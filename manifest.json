@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "kdk.file-defaults",
+  "name": "File Defaults",
+  "version": "0.1.0",
+  "author": "k-kostin",
+  "description": "Choose the default file manager from Omarchy's own Setup > Defaults menu.",
+  "kinds": ["service"],
+  "entryPoints": {"service": "Service.qml"}
+}
