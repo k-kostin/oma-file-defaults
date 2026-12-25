@@ -8,6 +8,18 @@ Choose **Folio, Flea, Strata or Nautilus** from Omarchy’s own **Setup → Defa
 
 ## 1. Install
 
+### Quick Install
+
+Run this command in a terminal to install and enable File Defaults.
+
+```sh
+omarchy plugin add https://github.com/k-kostin/oma-file-defaults.git --enable
+```
+
+**OR**
+
+### Install from the Omarchy menu
+
 Press **Super + Space → Setup → Plugins → Add Plugin**. Paste this URL and confirm installation.
 
 ```text
