@@ -28,9 +28,9 @@ class Test(unittest.TestCase):
  def test_register_idempotent(self):
   base='{\n // Keep this, including punctuation { }\n "personal":{"label":"notes"},\n}\n'
   s.write(s.MENU,base);s.register();a=s.read(s.MENU);s.register();self.assertEqual(a,s.read(s.MENU));self.assertEqual(s.remove_block(a,s.START,s.END),base)
-  self.assertEqual(len([k for k in s.parse_jsonc(a) if k.startswith(s.PREFIX)]),8)
+  self.assertEqual(len([k for k in s.parse_jsonc(a) if k.startswith(s.PREFIX)]),14)
  def test_empty(self):
-  base='{}';s.write(s.MENU,base);s.register();self.assertEqual(len(s.parse_jsonc(s.read(s.MENU))),8);self.assertEqual(s.remove_block(s.read(s.MENU),s.START,s.END),base)
+  base='{}';s.write(s.MENU,base);s.register();self.assertEqual(len(s.parse_jsonc(s.read(s.MENU))),14);self.assertEqual(s.remove_block(s.read(s.MENU),s.START,s.END),base)
  def test_switch_and_restore(self):
   base={p:s.read(p) for p in (s.MIMEFILE,s.BINDINGS,s.PORTAL,s.SERVICE)}
   for key in ('flea','strata','nautilus','folio'):
@@ -168,6 +168,20 @@ class Test(unittest.TestCase):
    s.write(path,invalid)
    self.assertFalse(s.available("strata"))
    with self.assertRaisesRegex(RuntimeError,"No matching"):s.change("strata")
+ def test_user_installed_flea(self):
+  exe=s.DATA/'flea/versions/0.6.1/lib/flea/flea-filemanager1'
+  s.write(exe,'#!/bin/sh\n')
+  desktop=s.DATA/'applications'/s.MANAGERS['flea'][2]
+  s.write(desktop,"[Desktop Entry]\nType=Application\nMimeType=inode/directory;\nExec="+str(exe.parents[2]/'bin/flea')+" --gui %f\n")
+  name=s.MANAGERS['flea'][4][0]
+  s.write(s.ROOTS[1]/'dbus-1/services'/name,None)
+  s.write(s.DBUSDIR/name,f'[D-BUS Service]\nName={s.BUS}\nExec={exe}\n')
+  self.assertTrue(s.available('flea'))
+  self.assertIn(str(exe),s.activation('flea'))
+  for bad in ('/usr/bin/flea-filemanager1','/usr/lib/flea/other'):
+   s.write(s.DBUSDIR/name,f'[D-BUS Service]\nName={s.BUS}\nExec={bad}\n')
+   self.assertFalse(s.available('flea'))
+
  def test_last_error(self):
   path=s.STATE/"last-error";s.write(path,"old")
   self.cli("available","folio")
@@ -188,10 +202,124 @@ class Test(unittest.TestCase):
   self.cli("register");self.assertEqual(s.read(s.MENU),menu)
  def test_upgrade(self):
   old=s.entries()
-  for name in (".remove",".adopt"):del old[s.PREFIX+name]
+  for name in (".remove",".adopt",".empty",".doctor"):del old[s.PREFIX+name]
+  for key in s.MANAGERS:del old[s.PREFIX+".partial-"+key]
   with patch.object(s,"entries",return_value=old):s.register()
   original=s.read(s.MENU)
   with patch.object(s,"confirm",return_value=False):self.cli("offer")
   self.assertEqual(s.read(s.MENU),original)
   self.cli("register");self.assertIn(s.PREFIX+".remove",s.parse_jsonc(s.read(s.MENU)))
+ def standalone(self,canonical=False):
+  root=s.DATA/"flea"
+  version=root/"versions/0.6.1"
+  helper=version/"lib/flea/flea-filemanager1"
+  app=version/"bin/flea"
+  for exe in (app,helper):
+   s.write(exe,"#!/bin/sh\n");exe.chmod(0o755)
+  (root/"current").symlink_to("versions/0.6.1")
+  self.launcher=s.DATA/"bin/flea"
+  self.launcher.parent.mkdir()
+  self.launcher.symlink_to(root/"current/bin/flea")
+  s.write(s.DATA/"applications"/s.MANAGERS["flea"][2],
+          f"[Desktop Entry]\nType=Application\nMimeType=inode/directory;\nExec={self.launcher} --gui %f\n")
+  self.private=s.DBUSDIR/s.MANAGERS["flea"][4][0]
+  self.helper=root/"current/lib/flea/flea-filemanager1"
+  bus=s.BUS if canonical else "com.thisisgm.flea.FileManager1"
+  s.write(s.SERVICE if canonical else self.private,f"[D-BUS Service]\nName={bus}\nExec={self.helper}\n")
+ def test_private_before_default_and_restore(self):
+  self.standalone()
+  original=s.read(self.private)
+  for key in ("flea","strata","flea"):
+   s.change(key)
+   if key=="flea":
+    self.assertIn(str(self.helper),s.read(s.SERVICE))
+    self.assertIn("Name="+s.BUS,s.read(s.SERVICE))
+   self.assertEqual(s.read(self.private),original)
+  s.change()
+  self.assertIsNone(s.read(s.SERVICE))
+  self.assertEqual(s.read(self.private),original)
+ def test_only_canonical_after_switch(self):
+  self.standalone(True)
+  original=s.read(s.SERVICE)
+  s.change("folio")
+  self.assertTrue(s.available("flea"))
+  s.change("flea")
+  self.assertIn(str(self.helper),s.read(s.SERVICE))
+  s.change()
+  self.assertEqual(s.read(s.SERVICE),original)
+ def test_no_mixing(self):
+  self.standalone()
+  s.write(self.private,None)
+  self.assertTrue(s.detected("flea"))
+  self.assertFalse(s.available("flea"))
+  self.assertEqual(self.cli("partial","flea"),0)
+  with patch.object(s,"confirm") as ask,self.assertRaises(RuntimeError):s.change("flea")
+  ask.assert_not_called()
+  self.assertIsNone(s.get_state())
+ def test_bad_suffix_and_escape(self):
+  self.standalone()
+  fake=s.DATA/"wrong/lib/flea/flea-filemanager1"
+  s.write(fake,"bad")
+  self.helper.unlink();self.helper.symlink_to(fake)
+  self.assertFalse(s.available("flea"))
+  self.assertFalse(s.same_install("flea",str(fake),s.DATA/"wrong/bin/flea"))
+ def test_diagnostics_private(self):
+  self.standalone()
+  s.BINDINGS.unlink();s.BINDINGS.symlink_to(s.MIMEFILE)
+  self.assertIn("symlink",s.doctor())
+  self.assertIn("multiple",s.doctor())
+  self.assertNotIn(str(s.DATA.parent),s.doctor())
+  with self.assertRaisesRegex(RuntimeError,"Linked configuration"):s.change("folio")
+  self.assertIsNone(s.get_state())
+ def test_empty_menu(self):
+  with patch.object(s,"ROOTS",[]),patch.object(s.shutil,"which",return_value=None):
+   self.assertEqual(self.cli("empty"),0)
+   self.assertEqual(s.doctor().count("not detected"),4)
+ def test_unsupported_desktop(self):
+  s.write(s.DATA/"applications"/"folio.desktop","[Desktop Entry]\nType=Application\nMimeType=inode/directory;\nExec=/bin/other\n")
+  self.assertTrue(s.detected("folio"))
+  self.assertFalse(s.available("folio"))
+ def test_portal_pairing(self):
+  self.standalone()
+  bus="org.freedesktop.impl.portal.desktop.flea"
+  s.write(s.DATA/"xdg-desktop-portal/portals/flea.portal",f"[portal]\nDBusName={bus}\nInterfaces={s.PICKER};\n")
+  path=s.DBUSDIR/(bus+".service")
+  s.write(path,f"[D-BUS Service]\nName={bus}\nExec=/usr/lib/flea/flea-portal\n")
+  self.assertEqual(s.portal_backend("flea"),"gtk")
+  s.write(path,f"[D-BUS Service]\nName={bus}\nExec={self.helper.with_name('flea-portal')}\n")
+  self.assertEqual(s.portal_backend("flea"),"flea;gtk")
+ def test_upgrade_011(self):
+  old={k:v for k,v in s.entries().items() if ".partial-" not in k and not k.endswith((".empty",".doctor"))}
+  with patch.object(s,"entries",return_value=old):s.register()
+  self.cli("offer")
+  self.assertIn(s.PREFIX+".doctor",s.parse_jsonc(s.read(s.MENU)))
+ def test_private_service_requires_exact_name_and_flags(self):
+  self.standalone()
+  original=s.read(self.private)
+  for raw in (original.replace("com.thisisgm.flea.FileManager1","org.example.Other"),
+              original.rstrip()+" --gui\n"):
+   s.write(self.private,raw)
+   self.assertFalse(s.available("flea"))
+   self.assertIsNone(s.read(s.SERVICE))
+ def test_private_name_in_canonical_is_not_a_source(self):
+  self.standalone()
+  s.write(s.SERVICE,s.read(self.private));s.write(self.private,None)
+  self.assertFalse(s.available("flea"))
+ def test_broken_portal_uses_gtk(self):
+  self.standalone()
+  s.write(s.DATA/"xdg-desktop-portal/portals/flea.portal","[broken")
+  self.assertEqual(s.portal_backend("flea"),"gtk")
+ def test_check_does_not_execute_desktop_arguments(self):
+  self.standalone()
+  file=s.DATA/"applications"/s.MANAGERS["flea"][2]
+  s.write(file,s.read(file).replace("Exec=","Exec=sh -c "))
+  with patch.object(s.subprocess,"run") as process:
+   self.assertFalse(s.available("flea"))
+   s.doctor()
+   process.assert_not_called()
+ def test_bad_desktop_does_not_hide_other_apps(self):
+  s.write(s.DATA/"applications"/"folio.desktop","[Desktop Entry]\nType=Application\nMimeType=inode/directory;\nExec=\"\n")
+  self.assertFalse(s.available("folio"))
+  self.assertTrue(s.available("strata"))
+  self.assertIn("Strata:",s.doctor())
 if __name__=='__main__':unittest.main()

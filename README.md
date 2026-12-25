@@ -36,7 +36,7 @@ On first launch, you’ll see this prompt.
 
 Choose **Yes**. Your current file manager stays in place until you pick one and confirm the switch.
 
-**Upgrading from 0.1.0?** Accept the menu update when the new version loads to get the recovery and removal actions.
+**Upgrading from 0.1.0 or 0.1.1?** Accept the menu update to get Diagnostics. If the prompt doesn’t appear, use the registration command below. You can keep your existing restore point.
 
 ## 3. Pick your file manager
 
@@ -51,7 +51,9 @@ Setup
      └─ File Manager
 ```
 
-Only managers with an executable, a desktop entry for folders and a matching FileManager1 service appear. The checkmark shows which app handles folders. It can change before running services catch up.
+A normal entry lets you switch. **⚠** means File Defaults found the app or its desktop entry but couldn’t match all the required components. Choose that row for a diagnosis. It won’t change your settings.
+
+**Flea standalone** works before you run `flea --default`. File Defaults reads the installer’s service definition, checks it against the desktop launcher, and registers the matching helper only after confirmation. The original definition stays in place. If you have more than one copy, the active desktop entry determines which one to use. The checkmark shows which app handles folders. It can change before running services catch up.
 
 For example, choose **Strata** and confirm. Here’s what changes.
 
@@ -64,7 +66,23 @@ For example, choose **Strata** and confirm. Here’s what changes.
 
 **Sign out and back in** to apply everything. A previous manager can still own the D-Bus service after its last window closes. File Defaults leaves running apps alone.
 
-Nautilus uses the GTK chooser. Other managers use GTK if their chooser descriptor is missing. A broken backend may still need repair. Apps with their own file dialogs can ignore portal settings.
+Nautilus uses the GTK chooser. Other managers request GTK if their chooser descriptor or matching portal service is missing. A broken backend may still need repair. Apps with their own file dialogs can ignore portal settings.
+
+### 🔍 Missing an app?
+
+Open **File Manager → Diagnostics**, or run this read-only check.
+
+```sh
+python3 -I ~/.config/omarchy/plugins/kdk.file-defaults/switcher.py doctor
+```
+
+The report shows installation type, duplicate candidates, FileManager1 availability and the configured chooser preference without printing personal paths. It checks files, not running D-Bus owners. A GTK fallback requires xdg-desktop-portal-gtk.
+
+- **Multiple installs** — check which copy your desktop entry launches. Use its matching service files.
+- **Missing or mismatched** — repair the installation before switching. File Defaults won't combine a standalone launcher with another version’s helper.
+- **Symlinked settings** — switching is blocked to protect your dotfiles. Executable links such as Flea’s `current` are supported separately.
+
+Tested with packaged Folio and Flea, the official Flea 0.6.1 standalone layout, a user-local Strata installation and Nautilus with GTK. Flatpak, AppImage and arbitrary launcher wrappers are outside the supported layouts.
 
 ## 4. Undo a switch
 
@@ -111,5 +129,7 @@ File Defaults runs as your user. It needs no root access, credentials or network
 Backups, archived restore points, saved service definitions and transaction records stay under `~/.local/state/kdk.file-defaults` by default, including after uninstall. Keep them until you’re done with recovery. Restore covers file contents and permission bits. Timestamps can change. Special modes and extended attributes are unsupported. Avoid editing these files during a switch.
 
 </details>
+
+Thanks to [@dealenx](https://github.com/dealenx) for the [original standalone Flea fix](https://github.com/k-kostin/oma-file-defaults/pull/1).
 
 [MIT license](LICENSE) · [Report a problem](https://github.com/k-kostin/oma-file-defaults/issues)
