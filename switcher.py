@@ -195,25 +195,109 @@ def enabled():
     except (OSError, ValueError, RuntimeError):
         return False
 
+PROBE_ERRORS = (ValueError, RuntimeError, OSError, configparser.Error, IndexError, KeyError)
+
 def desktop_path(key):
-    desktop = MANAGERS[key][2]
     for root in ROOTS:
-        path = root / "applications" / desktop
+        path = root / "applications" / MANAGERS[key][2]
         if read(path) is not None:
-            conf = ini(read(path))
-            if conf.get("Desktop Entry", "Hidden", fallback="false").lower() == "true": return None
-            if MIME not in conf.get("Desktop Entry", "MimeType", fallback="").split(";"): return None
             return path
     return None
 
+def launcher(key):
+    path = desktop_path(key)
+    if not path:
+        return None
+    section = ini(read(path))["Desktop Entry"]
+    if (section.get("Hidden", "false").lower() == "true" or
+            section.get("Type") != "Application" or
+            MIME not in section.get("MimeType", "").split(";")):
+        return None
+    exe = shlex.split(section.get("Exec", ""))[0]
+    if Path(exe).name != MANAGERS[key][1] or ("/" in exe and not exe.startswith("/")):
+        return None
+    resolved = shutil.which(exe)
+    return Path(resolved) if resolved and os.path.isabs(resolved) else None
+
 def installed(key):
-    return bool(shutil.which(MANAGERS[key][1]) and desktop_path(key))
+    try:
+        return bool(launcher(key))
+    except PROBE_ERRORS:
+        return False
+
+def detected(key):
+    if shutil.which(MANAGERS[key][1]):
+        return True
+    try:
+        return desktop_path(key) is not None
+    except PROBE_ERRORS:
+        return True
 
 def available(key):
     try:
         return bool(installed(key) and activation(key))
-    except (RuntimeError, ValueError, OSError, configparser.Error):
+    except PROBE_ERRORS:
         return False
+
+def same_install(key, exe, app):
+    # Compare resolved identities, but keep the installer's stable "current" in Exec.
+    if not app or not exe.startswith("/") or not shutil.which(exe):
+        return False
+    actual = Path(exe).resolve()
+    app = app.resolve()
+    if key != "flea":
+        binary = MANAGERS[key][1]
+        candidates = [HOME/".local/bin"/binary, Path("/usr/bin")/binary,
+                      Path("/usr/local/bin")/binary]
+        on_path = shutil.which(binary)
+        if on_path: candidates.append(Path(on_path))
+        return actual == app and any(actual == p.resolve() for p in candidates)
+    if actual.parts[-3:] != ("lib","flea","flea-filemanager1"):
+        return False
+    base = actual.parents[2]
+    if app != base/"bin/flea":
+        return False
+    if base in (Path("/usr"), Path("/usr/local")):
+        return Path(exe) == actual
+    for root in ROOTS:
+        if base.parent != root.resolve()/"flea/versions":
+            continue
+        if Path(exe) in (actual, root/"flea/current/lib/flea/flea-filemanager1"):
+            return True
+    return False
+
+def linked_config():
+    for path in (BINDINGS, MIMEFILE, PORTAL, SERVICE, MENU):
+        if any(part.is_symlink() for part in (path, *path.parents)):
+            return True
+    return False
+
+def doctor():
+    lines = ["File Defaults 0.1.2"]
+    for key, (label, exe, desktop, _, _) in MANAGERS.items():
+        if not detected(key):
+            lines.append(label + ": not detected")
+            continue
+        try:
+            app = launcher(key)
+            copies = {p.resolve() for p in (Path(d)/exe for d in os.get_exec_path() if d)
+                      if p.is_absolute() and p.is_file() and os.access(p, os.X_OK)}
+            if app: copies.add(app.resolve())
+            duplicates = len(copies)>1 or sum((r/"applications"/desktop).is_file() for r in ROOTS)>1
+            origin = "system" if app and app.resolve().is_relative_to("/usr") else "local"
+            if app and key == "flea" and any(
+                    app.resolve().is_relative_to(r.resolve()/"flea/versions") for r in ROOTS):
+                origin = "standalone"
+            source = origin if app else "missing or unsupported launcher/desktop"
+            if duplicates: source += " (multiple installs or desktop entries)"
+            service = "OK" if available(key) else "missing or mismatched"
+            chooser = portal_backend(key).split(";")[0] if app else "unknown"
+            lines.append(f"{label}: {source} | FileManager1: {service} | chooser: {chooser}")
+        except PROBE_ERRORS:
+            lines.append(label + ": invalid installation or configuration")
+    if linked_config():
+        lines.append("Blocked: symlinked configuration. Use regular files for managed settings.")
+    return "\n".join(lines)
 
 def query():
     with subprocess.Popen(["xdg-mime","query","default",MIME], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
@@ -248,6 +332,14 @@ def entries():
             "when": command("available", key),
             "checked": command("current", key),
             "action": command("select", key)}
+        items[PREFIX+".partial-"+key] = {
+            "label": label+" ⚠", "when": command("partial", key),
+            "action": command("diagnostics", key)}
+    items[PREFIX+".empty"] = {
+        "label": "Нет менеджеров" if ru else "No managers found",
+        "when": command("empty"), "action": command("diagnostics")}
+    items[PREFIX+".doctor"] = {
+        "label": "Диагностика" if ru else "Diagnostics", "action": command("diagnostics")}
     items[PREFIX+".restore"] = {"icon": "", "label": "Вернуть прежние настройки" if ru else "Restore previous setup",
                                 "when": command("can-restore"), "action": command("restore")}
     items[PREFIX+".adopt"] = {
@@ -265,10 +357,14 @@ def owned_menu(raw):
     body = block.split(END,1)[0].split(START,1)[-1].strip().rstrip(",")
     content = json.loads("{"+body+"}")
     current = entries()
+    if PREFIX+".doctor" not in content:
+        for key in MANAGERS:
+            del current[PREFIX+".partial-"+key]
+        del current[PREFIX+".empty"], current[PREFIX+".doctor"]
     if PREFIX+".remove" not in content and PREFIX+".adopt" not in content:
         # Exact pre-0.1.1 layout, with the original helper path.
         del current[PREFIX+".remove"], current[PREFIX+".adopt"]
-    for item in (PREFIX, PREFIX+".restore", PREFIX+".adopt", PREFIX+".remove"):
+    for item in (PREFIX, PREFIX+".restore", PREFIX+".adopt", PREFIX+".remove", PREFIX+".doctor", PREFIX+".empty"):
         if item not in current: continue
         for field in ("title","label"):
             if field in current[item] and item in content:
@@ -332,58 +428,69 @@ def set_ini(raw, section, key, value):
     return "".join(lines)
 
 def activation(key):
-    # Copy the manager's packaged validated service, rather than inventing flags.
-    names = MANAGERS[key][4]
-    paths = [root / "dbus-1/services" / name for root in ROOTS for name in names]
+    app = launcher(key)
+    names = list(dict.fromkeys([*MANAGERS[key][4], SERVICE.name]))
+    paths = [root/"dbus-1/services"/name for root in ROOTS for name in names]
     if key == "strata":
-        paths += [root / "strata" / names[0] for root in ROOTS]
-    # The canonical name might point at another manager; verify Exec.
+        paths += [root/"strata"/names[0] for root in ROOTS]
+    saved = get_state() or {}
+    cache = load("activation.json") or {}
+    if not app: fail("Selected manager is not installed")
     for path in paths:
-        raw = read(path)
-        if raw is None:
-            saved = get_state() or {}
-            raw = saved.get("before", {}).get(str(path))
-            if raw is None and path.parent == DBUSDIR:
-                # A user-only service can be absent even after restoring an adopted baseline.
-                raw = (load("activation.json") or {}).get(str(path))
-        validated = checked_service(key, raw)
-        if validated: return validated
+        # Even an existing canonical service may now belong to another manager.
+        for raw in (read(path), saved.get("before", {}).get(str(path)), cache.get(str(path))):
+            private = key == "flea" and path.name == names[0]
+            result = checked_service(key, raw, app, private)
+            if result: return result
     fail("No matching installed FileManager1 service found. Install the complete package first.")
 
-def checked_service(key, raw):
+def checked_service(key, raw, app=None, private=False):
     if not raw: return None
-    executable = MANAGERS[key][1]
     try:
-        conf = ini(raw)
-        exec_str = conf.get("D-BUS Service","Exec")
-        if conf.get("D-BUS Service","Name") != BUS: return None
-        exe = shlex.split(exec_str)[0]
-        check = Path(exe).name
-        if check != executable and not (key == "flea" and check == "flea-filemanager1"): return None
-        if not shutil.which(exe): return None
+        section = ini(raw)["D-BUS Service"]
+        name = section["Name"]
+        if name != BUS and not (key == "flea" and private and name == "com.thisisgm.flea.FileManager1"):
+            return None
+        args = shlex.split(section["Exec"])
         allowed = {"folio":["--file-manager-service"], "strata":["--gapplication-service"],
                    "flea":[], "nautilus":["--gapplication-service"]}
-        if shlex.split(exec_str)[1:] != allowed[key] or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+(?: --[a-z-]+)?",exec_str):
+        if not args or args[1:] != allowed[key]: return None
+        exe = args[0]
+        if not re.fullmatch(r"/[a-zA-Z0-9_./+@,:= -]+", exe) or ".." in Path(exe).parts:
             return None
-        # Packaged under /usr/lib/flea, or the user installer's ~/.local/share/flea/versions/*/lib.
-        if key == "flea" and Path(os.path.realpath(exe)).parts[-3:] != ("lib","flea","flea-filemanager1"):
-            return None
-        if key != "flea" and exe != shutil.which(executable): return None
-        return "[D-BUS Service]\nName="+BUS+"\nExec="+exec_str+"\n"
-    except (ValueError, KeyError, OSError, configparser.Error, IndexError):
+        if not same_install(key, exe, app or launcher(key)): return None
+        command_line = " ".join([f'"{exe}"' if " " in exe else exe, *allowed[key]])
+        return f"[D-BUS Service]\nName={BUS}\nExec={command_line}\n"
+    except PROBE_ERRORS:
         return None
 
 def portal_backend(key):
     backend = MANAGERS[key][3]
-    for root in ROOTS:
-        p = root/"xdg-desktop-portal/portals"/(backend+".portal")
-        if read(p) is not None:
-            try:
-                if PICKER in ini(read(p)).get("portal","Interfaces",fallback="").split(";"):
-                    return "gtk" if backend=="gtk" else backend+";gtk"
-            except (OSError, configparser.Error): pass
-    if backend != "gtk": print(f"{backend} portal not installed; using GTK chooser.")
-    return "gtk"
+    if backend == "gtk": return "gtk"
+    bus = "org.freedesktop.impl.portal.desktop." + backend
+    def first(relative):
+        for root in ROOTS:
+            raw = read(root/relative)
+            if raw is not None: return ini(raw)
+        return {}
+    try:
+        descriptor = first(f"xdg-desktop-portal/portals/{backend}.portal")["portal"]
+        if descriptor["DBusName"] != bus or PICKER not in descriptor["Interfaces"].split(";"):
+            return "gtk"
+        service = first(f"dbus-1/services/{bus}.service")["D-BUS Service"]
+        args = shlex.split(service["Exec"])
+        app = launcher(key)
+        if service["Name"] != bus or not app or not shutil.which(args[0]): return "gtk"
+        if key == "flea":
+            helper = Path(args[0])
+            if helper.name != "flea-portal" or len(args) != 1: return "gtk"
+            if not same_install(key, str(helper.with_name("flea-filemanager1")), app): return "gtk"
+            if helper.resolve().parent != app.resolve().parents[1]/"lib/flea": return "gtk"
+        elif not same_install(key, args[0], app) or args[1:] != (["chooser"] if key == "folio" else ["--portal"]):
+            return "gtk"
+        return backend+";gtk"
+    except PROBE_ERRORS:
+        return "gtk"
 
 def conflicting_services():
     try: fd = parent(SERVICE)
@@ -591,6 +698,8 @@ def adopt():
 def error_message(error):
     # Only fixed strings are passed to notification helpers.
     messages = {
+        "Linked configuration": ("Symlinked settings are read-only here. Use regular files for managed settings.",
+                                 "Настройки содержат символьные ссылки. Для переключения нужны обычные файлы."),
         "Configuration changed": ("Settings changed elsewhere. Choose Use current settings to set a new restore point.",
                                   "Настройки изменились. Выберите «Принять текущие настройки» для новой точки восстановления."),
         "Selected manager is not installed": ("File manager unavailable. Check its installation.", "Проверьте установку файлового менеджера."),
@@ -606,6 +715,7 @@ def error_message(error):
     return localized(*messages.get(reason, ("Operation blocked. See last-error for details.", "Операция заблокирована. Подробности в last-error.")))
 
 def change(key=None):
+    if linked_config(): fail("Linked configuration")
     if key and (not enabled() or native_menu()): fail("Plugin disabled or native menu present")
     saved = get_state()
     if not key and not saved: fail("Nothing to restore")
@@ -658,12 +768,32 @@ def unregister():
         write(MENU,remove_block(raw,START,END),raw)
     return True
 
+def diagnostics(key=None):
+    text = doctor().replace("\n", "\n\n").replace(" | FileManager1:", "\nFileManager1:")
+    if key:
+        if not installed(key):
+            text = localized("Check the executable and folder desktop entry.",
+                             "Проверьте программу и её desktop-файл для папок.") + "\n\n" + text
+        elif not available(key):
+            text = localized("Install a matching FileManager1 service for this copy.",
+                             "Установите службу FileManager1 для этой копии программы.") + "\n\n" + text
+    subprocess.run(["zenity","--info","--no-markup","--width=550","--title=File Defaults","--text="+text],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("verb",choices=["register","offer","unregister","enabled","available","current","can-restore","can-adopt","adopt","select","restore","recover"])
+    parser.add_argument("verb",choices=["doctor","diagnostics","partial","empty","register","offer","unregister","enabled","available","current","can-restore","can-adopt","adopt","select","restore","recover"])
     parser.add_argument("manager",nargs="?",choices=MANAGERS)
     args = parser.parse_args()
     action, key = args.verb, args.manager
+    if action == "doctor":
+        print(doctor())
+        return 0
+    if action == "diagnostics":
+        diagnostics(key)
+        return 0
+    if action == "empty": return int(any(detected(k) for k in MANAGERS))
+    if action == "partial": return int(not (key and detected(key) and not available(key)))
     if action == "enabled": return int(not enabled() or native_menu())
     if action == "available": return int(not (enabled() and not native_menu() and key and available(key)))
     if action == "current": return int(not (key and query() == MANAGERS[key][2]))
@@ -674,15 +804,15 @@ def main():
     if action in ("register","offer"):
         original = read(MENU)
         existing = parse_jsonc(original or "{}")
-        upgrade = PREFIX in existing and PREFIX+".remove" not in existing
+        upgrade = PREFIX in existing and PREFIX+".doctor" not in existing
         if action == "offer" and (not enabled() or native_menu() or
                                   (PREFIX in existing and not upgrade) or read(STATE/"declined")):
             return 0
         prompt = localized("Add File Manager to Defaults? Only the menu configuration will change.",
                            "Добавить файловый менеджер в настройки по умолчанию? Изменится только меню.")
         if upgrade:
-            prompt = localized("Update the File Manager menu to add recovery and removal actions?",
-                               "Обновить меню файлового менеджера для восстановления и удаления?")
+            prompt = localized("Update the File Manager menu to show diagnostics and incomplete installations?",
+                               "Обновить меню файлового менеджера для диагностики установленных программ?")
         if not confirm(prompt):
             if action == "offer": write(STATE/"declined","1",None)
             return 0
