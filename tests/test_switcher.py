@@ -52,8 +52,22 @@ class Test(unittest.TestCase):
   with self.assertRaises(RuntimeError):s.plan("flea")
   self.assertIsNone(s.get_state())
  def test_conflict_service(self):
-  rival=s.DBUSDIR/'io.github.lgse.Strata.FileManager1.service';original=f'[D-BUS Service]\nName={s.BUS}\nExec=/usr/bin/other\n';s.write(rival,original)
+  rival=s.DBUSDIR/'io.github.lgse.Strata.FileManager1.service';original=f'[D-BUS Service]\nName={s.BUS}\nExec=/usr/bin/strata --gapplication-service\n';s.write(rival,original)
   s.change('flea');self.assertFalse(rival.exists());s.change();self.assertEqual(s.read(rival),original)
+ def test_user_only_service(self):
+  name=s.MANAGERS['strata'][4][0]
+  original=s.ROOTS[1]/'dbus-1/services'/name
+  s.write(s.DBUSDIR/name,s.read(original));s.write(original,None)
+  s.change('flea');s.change('strata')
+  self.assertIn('strata --gapplication-service',s.read(s.SERVICE))
+  s.change();self.assertTrue((s.DBUSDIR/name).exists())
+ def test_unknown_command_before_prompt(self):
+  for path in (s.SERVICE,s.DBUSDIR/s.MANAGERS['strata'][4][0]):
+   s.write(path,f'[D-BUS Service]\nName={s.BUS}\nExec=/usr/bin/other\n')
+   with patch.object(s,'confirm') as prompt:
+    with self.assertRaises(RuntimeError):s.change('flea')
+    prompt.assert_not_called()
+   s.write(path,None)
  def test_disabled(self):
   s.write(s.SHELL,'{"plugins":[]}');self.assertFalse(s.enabled())
   with self.assertRaises(RuntimeError):s.change('flea')
@@ -77,7 +91,7 @@ class Test(unittest.TestCase):
  def test_interrupted(self):
   old=s.read(s.MIMEFILE)
   s.write(s.STATE/"key",os.urandom(32).hex())
-  s.save(s.JOURNAL,dict(before={str(s.MIMEFILE):old},expected={str(s.MIMEFILE):"new"},saved=None))
+  s.save(s.JOURNAL,dict(before={str(s.MIMEFILE):old},expected={str(s.MIMEFILE):"new"},saved=None,before_modes=s.modes([str(s.MIMEFILE)]),expected_modes=s.modes([str(s.MIMEFILE)])))
   s.write(s.MIMEFILE,"new")
   s.recover()
   self.assertEqual(s.read(s.MIMEFILE),old)
@@ -93,4 +107,24 @@ class Test(unittest.TestCase):
   with patch.dict(os.environ,OMARCHY_PATH=str(s.DATA)):
    s.register()
   self.assertIsNone(s.read(s.MENU))
+ def test_modes(self):
+  rival=s.DBUSDIR/"io.github.lgse.Strata.FileManager1.service"
+  s.write(rival,"[D-BUS Service]\nName="+s.BUS+"\nExec=/usr/bin/strata --gapplication-service\n")
+  for path in (rival,s.MIMEFILE,s.BINDINGS,s.PORTAL):path.chmod(0o640)
+  s.change("flea")
+  self.assertEqual(s.permissions(s.MIMEFILE),0o640)
+  s.change("folio")
+  s.change()
+  for path in (rival,s.MIMEFILE,s.BINDINGS,s.PORTAL):self.assertEqual(s.permissions(path),0o640)
+ def test_unknown_service(self):
+  rival=s.DBUSDIR/"personal.service"
+  s.write(rival,"[D-BUS Service]\nName="+s.BUS+"\nExec=/usr/bin/other\n")
+  with patch.object(s,"confirm") as ask,self.assertRaises(RuntimeError):s.change("flea")
+  ask.assert_not_called()
+  self.assertTrue(rival.exists())
+ def test_mode_drift(self):
+  s.change("flea")
+  s.MIMEFILE.chmod(0o644)
+  with self.assertRaises(RuntimeError):s.change()
+  self.assertEqual(s.permissions(s.MIMEFILE),0o644)
 if __name__=='__main__':unittest.main()

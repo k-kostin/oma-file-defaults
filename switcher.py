@@ -98,7 +98,32 @@ def read(path):
     finally:
         os.close(fd)
 
-def write(path, content, expected=...):
+def permissions(path):
+    try:
+        fd = parent(path)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            handle = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(handle)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                fail("Unsafe target")
+            if info.st_mode & 0o7000 or os.listxattr(handle):
+                fail("Unsupported file attributes")
+            return stat.S_IMODE(info.st_mode)
+        finally:
+            os.close(handle)
+    finally:
+        os.close(fd)
+
+def modes(files):
+    return {path:permissions(Path(path)) for path in files}
+
+def write(path, content, expected=..., mode=None):
     fd = parent(path, True)
     temp = None
     try:
@@ -121,6 +146,8 @@ def write(path, content, expected=...):
             with os.fdopen(handle, "wb") as stream:
                 stream.write(data)
                 stream.flush()
+                if mode is not None or old is not None:
+                    os.fchmod(handle, mode if mode is not None else stat.S_IMODE(info.st_mode))
                 os.fsync(handle)
         if read_at(fd, path.name) != old:
             fail("Concurrent edit")
@@ -288,32 +315,39 @@ def set_ini(raw, section, key, value):
 
 def activation(key):
     # Copy the manager's packaged validated service, rather than inventing flags.
-    executable = MANAGERS[key][1]
     names = MANAGERS[key][4]
     paths = [root / "dbus-1/services" / name for root in ROOTS for name in names]
     if key == "strata":
         paths += [root / "strata" / names[0] for root in ROOTS]
     # The canonical name might point at another manager; verify Exec.
     for path in paths:
-        if read(path) is None: continue
-        try:
-            raw = read(path)
-            conf = ini(raw)
-            exec_str = conf.get("D-BUS Service","Exec")
-            if conf.get("D-BUS Service","Name") != BUS: continue
-            exe = shlex.split(exec_str)[0]
-            check = Path(exe).name
-            if check != executable and not (key == "flea" and check == "flea-filemanager1"): continue
-            if not shutil.which(exe): continue
-            allowed = {"folio":["--file-manager-service"], "strata":["--gapplication-service"],
-                       "flea":[], "nautilus":["--gapplication-service"]}
-            if shlex.split(exec_str)[1:] != allowed[key] or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+(?: --[a-z-]+)?",exec_str):
-                continue
-            if key == "flea" and exe != "/usr/lib/flea/flea-filemanager1": continue
-            if key != "flea" and exe != shutil.which(executable): continue
-            return "[D-BUS Service]\nName="+BUS+"\nExec="+exec_str+"\n"
-        except (ValueError, KeyError, OSError, configparser.Error): continue
+        raw = read(path)
+        if raw is None:
+            raw = (get_state() or {}).get("before", {}).get(str(path))
+        validated = checked_service(key, raw)
+        if validated: return validated
     fail("No matching installed FileManager1 service found. Install the complete package first.")
+
+def checked_service(key, raw):
+    if not raw: return None
+    executable = MANAGERS[key][1]
+    try:
+        conf = ini(raw)
+        exec_str = conf.get("D-BUS Service","Exec")
+        if conf.get("D-BUS Service","Name") != BUS: return None
+        exe = shlex.split(exec_str)[0]
+        check = Path(exe).name
+        if check != executable and not (key == "flea" and check == "flea-filemanager1"): return None
+        if not shutil.which(exe): return None
+        allowed = {"folio":["--file-manager-service"], "strata":["--gapplication-service"],
+                   "flea":[], "nautilus":["--gapplication-service"]}
+        if shlex.split(exec_str)[1:] != allowed[key] or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+(?: --[a-z-]+)?",exec_str):
+            return None
+        if key == "flea" and exe != "/usr/lib/flea/flea-filemanager1": return None
+        if key != "flea" and exe != shutil.which(executable): return None
+        return "[D-BUS Service]\nName="+BUS+"\nExec="+exec_str+"\n"
+    except (ValueError, KeyError, OSError, configparser.Error, IndexError):
+        return None
 
 def portal_backend(key):
     backend = MANAGERS[key][3]
@@ -342,7 +376,9 @@ def conflicting_services():
         try:
             raw = read(path)
             if ini(raw).get("D-BUS Service","Name",fallback="") == BUS:
-                read(path); result.append(path)
+                if path.name not in {n for m in MANAGERS.values() for n in m[4]}:
+                    fail("Unrecognized conflicting service")
+                result.append(path)
         except configparser.Error: fail("Invalid service")
     return result
 
@@ -377,9 +413,13 @@ o.rebind("SUPER + ALT + SHIFT + F", "File manager (cwd)", [[xdg-open "$(omarchy-
         str(PORTAL):set_ini(port,"preferred",PICKER,portal_backend(key)),
         str(BINDINGS):base+binding,
     }
-    source(SERVICE)
+    current = source(SERVICE)
+    if current is not None and not any(checked_service(k,current) for k in MANAGERS):
+        fail("Unexpected canonical service")
     for path in conflicting_services():
-        source(path)
+        raw = source(path)
+        if not any(path.name in m[4] and checked_service(k,raw) for k,m in MANAGERS.items()):
+            fail("Unexpected conflicting service")
         p[str(path)]=None
     return p
 
@@ -420,6 +460,12 @@ def load(name):
         if pair is None: continue
         validate(pair["before"])
         validate(pair["expected"])
+        for name in ("before_modes", "expected_modes"):
+            values = pair[name]
+            if values.keys() != pair["before"].keys() or any(
+                v is not None and (type(v) is not int or not 0 <= v <= 0o777)
+                for v in values.values()):
+                fail("Invalid journal permissions")
         if pair["before"].keys() != pair["expected"].keys():
             fail("Incomplete journal")
     return value
@@ -430,29 +476,45 @@ def get_state():
 def recover():
     pending = load(JOURNAL)
     if not pending: return
+    for target, original in pending["before"].items():
+        path = Path(target)
+        observed = (read(path), permissions(path))
+        if observed not in ((original, pending["before_modes"][target]),
+                           (pending["expected"][target], pending["expected_modes"][target])):
+            fail("External modification during recovery")
     for target, original in reversed(list(pending["before"].items())):
         path = Path(target)
         current = read(path)
         if current == original: continue
         if current != pending["expected"][target]:
             fail("External modification during recovery")
-        write(path, original, current)
+        write(path, original, current, pending["before_modes"][target])
     save(SAVED, pending["saved"])
     save(JOURNAL, None)
 
-def transaction(new, old, saved, result, manager=None):
+def transaction(new, old, saved, result, manager=None, old_modes=None):
     validate(new)
     if not read(STATE/"key"):
         write(STATE/"key", os.urandom(32).hex(), None)
     if load(JOURNAL): fail("Recover interrupted transaction first")
-    save(JOURNAL, {"before":old, "expected":new, "saved":saved})
+    if old_modes is None: old_modes = modes(old)
+    if old_modes != modes(old): fail("Permissions changed")
+    new_modes = {path:(None if value is None else old_modes[path] if old_modes[path] is not None else 0o600)
+                 for path,value in new.items()}
+    if not manager: new_modes = saved["before_modes"]
+    if result:
+        result["before_modes"] = {**old_modes, **(saved or {}).get("before_modes",{})}
+        result["expected_modes"] = {**(saved or {}).get("expected_modes",{}), **new_modes}
+    save(JOURNAL, {"before":old, "expected":new, "saved":saved,
+                   "before_modes":old_modes, "expected_modes":new_modes})
     try:
         for path, content in new.items():
-            write(Path(path), content, old[path])
+            write(Path(path), content, old[path], new_modes[path])
         if manager and query() != MANAGERS[manager][2]:
             fail("Folder preference overridden")
         if any(read(Path(path)) != content for path, content in new.items()):
             fail("Concurrent edit")
+        if modes(new) != new_modes: fail("Permissions changed")
         save(SAVED, result)
         save(JOURNAL, None)
     except BaseException:
@@ -472,12 +534,14 @@ def change(key=None):
     if key and (not enabled() or native_menu()): fail("Plugin disabled or native menu present")
     saved = get_state()
     if not key and not saved: fail("Nothing to restore")
+    if saved and modes(saved["expected"]) != saved["expected_modes"]: fail("Permissions changed")
     if saved and any(read(Path(path)) != value for path,value in saved["expected"].items()):
         fail("Configuration changed")
     old = {}
     new = plan(key, True, old) if key else saved["before"]
     validate(new)
     if not key: old = {path:read(Path(path)) for path in new}
+    old_modes = modes(old)
     if key and plan(key, True) != new: fail("Concurrent edit")
     if saved and any(old.get(path, read(Path(path))) != value for path,value in saved["expected"].items()):
         fail("Concurrent edit")
@@ -486,20 +550,26 @@ def change(key=None):
         result = {"before":{**old, **(saved or {}).get("before",{})},
                   "expected":{**(saved or {}).get("expected",{}), **new}}
     label = MANAGERS[key][0] if key else "Restore original configuration"
-    files = "\n".join(Path(path).name + (" (remove)" if value is None else "")
-                      for path,value in new.items() if old[path] != value)
-    if not files and key: return
+    files = "FileManager1: replace conflicting user services" if any(
+        value is None and old[path] is not None for path,value in new.items()) else ""
+    if key:
+        chooser = portal_backend(key).split(";")[0]
+        files += "\nFileChooser: " + ("GTK" if chooser == "gtk" else label + " + GTK")
+    else:
+        files = "Restore the original files and permissions."
+
+    if key and new == old: return
     message = (label + "\n\nReplace both file shortcuts (including custom bindings), folder MIME, "
                "FileManager1 activation and the FileChooser preference?\n\n" + files +
                "\n\nExisting apps and portals may keep their settings until your next login.")
     if (read(CONFIG/"omarchy/language") or "").strip().startswith("ru"):
         message = ((label if key else "Вернуть прежние настройки") +
                    "\n\nЗаменить обе горячие клавиши, включая пользовательские, обработчик папок, "
-                   "службу FileManager1 и выбор файлов?\n\n" + files.replace(" (remove)", " (удалить)") +
+                   "службу FileManager1 и выбор файлов?\n\n" + files.replace("replace conflicting user services", "заменить конфликтующие пользовательские службы").replace("Restore the original files and permissions.", "Восстановить исходные файлы и права.") +
                    "\n\nДля применения всех изменений потребуется повторный вход.")
     if not confirm(message): return
     if key and (not enabled() or native_menu() or plan(key, True) != new): fail("Selection changed")
-    transaction(new,old,saved,result,key)
+    transaction(new,old,saved,result,key,old_modes)
     notify("Saved. Sign in again to activate all changes.")
 
 def unregister():
@@ -510,7 +580,7 @@ def unregister():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("verb",choices=["register","unregister","enabled","available","current","can-restore","select","restore","recover"])
+    parser.add_argument("verb",choices=["register","offer","unregister","enabled","available","current","can-restore","select","restore","recover"])
     parser.add_argument("manager",nargs="?",choices=MANAGERS)
     args = parser.parse_args()
     action, key = args.verb, args.manager
@@ -518,11 +588,17 @@ def main():
     if action == "available": return int(not (enabled() and not native_menu() and key and available(key)))
     if action == "current": return int(not (key and query() == MANAGERS[key][2]))
     if action == "can-restore": return int(not (enabled() and get_state()))
-    if action == "register":
+    if action == "offer":
+        if not enabled() or native_menu() or PREFIX in parse_jsonc(read(MENU) or "{}"):
+            return 0
+        if read(STATE/"declined"): return 0
+    if action in ("register","offer"):
         prompt = "Add Setup → Defaults → File Manager to your Omarchy menu? This only edits omarchy-menu.jsonc."
         if (read(CONFIG/"omarchy/language") or "").strip().startswith("ru"):
             prompt = "Добавить пункт «Файловый менеджер» в меню Omarchy? Будет изменён только omarchy-menu.jsonc."
-        if not confirm(prompt): return 0
+        if not confirm(prompt):
+            if action == "offer": write(STATE/"declined","1",None)
+            return 0
     fd = parent(STATE/"lock", True)
     try:
         lock = os.open("lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600,dir_fd=fd)
@@ -534,7 +610,7 @@ def main():
         if action == "recover":
             if confirm("Undo the interrupted File Defaults transaction?"): recover()
         elif load(JOURNAL): fail("Recovery required")
-        elif action == "register": register()
+        elif action in ("register","offer"): register()
         elif action == "unregister": unregister()
         elif action == "restore": change()
         elif action == "select" and key: change(key)
@@ -544,8 +620,12 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,configparser.Error):
-        if len(sys.argv)>1 and sys.argv[1] in ("register","select","restore","recover","unregister"):
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,configparser.Error) as error:
+        if len(sys.argv)>1 and sys.argv[1] in ("offer","register","select","restore","recover","unregister"):
+            try:
+                reason = str(error) if type(error) is RuntimeError else type(error).__name__
+                write(STATE/"last-error",reason[:256])
+            except (OSError,RuntimeError,ValueError): pass
             print("File Defaults: operation blocked. Check conflicts or pending recovery.",file=sys.stderr)
             try: notify("Operation blocked. Check conflicts or pending recovery.")
             except (OSError,subprocess.SubprocessError): pass
