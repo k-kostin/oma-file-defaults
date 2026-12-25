@@ -28,9 +28,9 @@ class Test(unittest.TestCase):
  def test_register_idempotent(self):
   base='{\n // Keep this, including punctuation { }\n "personal":{"label":"notes"},\n}\n'
   s.write(s.MENU,base);s.register();a=s.read(s.MENU);s.register();self.assertEqual(a,s.read(s.MENU));self.assertEqual(s.remove_block(a,s.START,s.END),base)
-  self.assertEqual(len([k for k in s.parse_jsonc(a) if k.startswith(s.PREFIX)]),6)
+  self.assertEqual(len([k for k in s.parse_jsonc(a) if k.startswith(s.PREFIX)]),8)
  def test_empty(self):
-  base='{}';s.write(s.MENU,base);s.register();self.assertEqual(len(s.parse_jsonc(s.read(s.MENU))),6);self.assertEqual(s.remove_block(s.read(s.MENU),s.START,s.END),base)
+  base='{}';s.write(s.MENU,base);s.register();self.assertEqual(len(s.parse_jsonc(s.read(s.MENU))),8);self.assertEqual(s.remove_block(s.read(s.MENU),s.START,s.END),base)
  def test_switch_and_restore(self):
   base={p:s.read(p) for p in (s.MIMEFILE,s.BINDINGS,s.PORTAL,s.SERVICE)}
   for key in ('flea','strata','nautilus','folio'):
@@ -127,4 +127,71 @@ class Test(unittest.TestCase):
   s.MIMEFILE.chmod(0o644)
   with self.assertRaises(RuntimeError):s.change()
   self.assertEqual(s.permissions(s.MIMEFILE),0o644)
+ def cli(self,*args):
+  with patch("sys.argv",["switcher",*args]):return s.main()
+ def test_adopt_then_switch_restore(self):
+  s.change("folio")
+  previous=s.read(s.STATE/s.SAVED)
+  edited=s.read(s.MIMEFILE).replace("folio.desktop","com.thisisgm.flea.desktop")
+  s.write(s.MIMEFILE,edited)
+  self.assertEqual(self.cli("can-restore"),1)
+  self.assertEqual(self.cli("can-adopt"),0)
+  with patch.object(s,"confirm",return_value=False):self.cli("adopt")
+  self.assertEqual(s.read(s.STATE/s.SAVED),previous)
+  self.cli("adopt")
+  archives=list(s.STATE.glob("backup-*.json"))
+  self.assertEqual(len(archives),1)
+  self.assertEqual(s.read(archives[0]),previous)
+  self.assertEqual(s.permissions(archives[0]),0o600)
+  self.assertEqual(self.cli("can-adopt"),1)
+  self.assertEqual(self.cli("can-restore"),0)
+  s.change("strata");s.change()
+  self.assertEqual(s.read(s.MIMEFILE),edited)
+ def test_edit_while_adopting(self):
+  s.change("folio");s.write(s.MIMEFILE,"external")
+  def edit(msg):
+   s.write(s.MIMEFILE,"other");return True
+  with patch.object(s,"confirm",edit),self.assertRaises(RuntimeError):self.cli("adopt")
+  self.assertEqual(s.read(s.MIMEFILE),"other")
+  self.assertTrue(s.drift(s.get_state()))
+ def test_user_service_after_adoption(self):
+  name=s.MANAGERS["strata"][4][0]
+  source=s.ROOTS[1]/"dbus-1/services"/name
+  s.write(s.DBUSDIR/name,s.read(source));s.write(source,None)
+  s.change("folio");s.write(s.MIMEFILE,s.read(s.MIMEFILE)+"# edit\n")
+  self.cli("adopt");s.change("strata");s.change()
+  self.assertTrue(s.available("strata"))
+  s.change("strata")
+ def test_service_availability(self):
+  path=s.ROOTS[1]/"dbus-1/services"/s.MANAGERS["strata"][4][0]
+  for invalid in [None,"[D-BUS Service]\\nExec=/untrusted"]:
+   s.write(path,invalid)
+   self.assertFalse(s.available("strata"))
+   with self.assertRaisesRegex(RuntimeError,"No matching"):s.change("strata")
+ def test_last_error(self):
+  path=s.STATE/"last-error";s.write(path,"old")
+  self.cli("available","folio")
+  with patch.object(s,"confirm",return_value=False):self.cli("select","folio")
+  self.assertEqual(s.read(path),"old")
+  self.cli("select","folio")
+  self.assertIsNone(s.read(path))
+ def test_private_errors(self):
+  self.assertNotIn("/private",s.error_message(RuntimeError("/private")))
+  self.assertIn("Use current settings",s.error_message(RuntimeError("Configuration changed")))
+ def test_remove_and_register(self):
+  initial='{"custom":{"label":"keep"}}'
+  s.write(s.MENU,initial);s.register();menu=s.read(s.MENU)
+  with patch.object(s,"confirm",return_value=False):self.cli("unregister")
+  self.assertEqual(s.read(s.MENU),menu)
+  self.cli("unregister");self.cli("offer")
+  self.assertEqual(s.read(s.MENU),initial)
+  self.cli("register");self.assertEqual(s.read(s.MENU),menu)
+ def test_upgrade(self):
+  old=s.entries()
+  for name in (".remove",".adopt"):del old[s.PREFIX+name]
+  with patch.object(s,"entries",return_value=old):s.register()
+  original=s.read(s.MENU)
+  with patch.object(s,"confirm",return_value=False):self.cli("offer")
+  self.assertEqual(s.read(s.MENU),original)
+  self.cli("register");self.assertIn(s.PREFIX+".remove",s.parse_jsonc(s.read(s.MENU)))
 if __name__=='__main__':unittest.main()

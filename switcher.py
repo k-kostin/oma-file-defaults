@@ -204,8 +204,14 @@ def desktop_path(key):
             return path
     return None
 
-def available(key):
+def installed(key):
     return bool(shutil.which(MANAGERS[key][1]) and desktop_path(key))
+
+def available(key):
+    try:
+        return bool(installed(key) and activation(key))
+    except (RuntimeError, ValueError, OSError, configparser.Error):
+        return False
 
 def query():
     with subprocess.Popen(["xdg-mime","query","default",MIME], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
@@ -242,6 +248,12 @@ def entries():
             "action": command("select", key)}
     items[PREFIX+".restore"] = {"icon": "", "label": "Вернуть прежние настройки" if ru else "Restore previous setup",
                                 "when": command("can-restore"), "action": command("restore")}
+    items[PREFIX+".adopt"] = {
+        "label": "Принять текущие настройки" if ru else "Use current settings",
+        "when": command("can-adopt"), "action": command("adopt")}
+    items[PREFIX+".remove"] = {
+        "label": "Убрать пункт меню" if ru else "Remove menu item",
+        "action": command("unregister")}
     return items
 
 def owned_menu(raw):
@@ -251,7 +263,11 @@ def owned_menu(raw):
     body = block.split(END,1)[0].split(START,1)[-1].strip().rstrip(",")
     content = json.loads("{"+body+"}")
     current = entries()
-    for item in (PREFIX, PREFIX+".restore"):
+    if PREFIX+".remove" not in content and PREFIX+".adopt" not in content:
+        # Exact pre-0.1.1 layout, with the original helper path.
+        del current[PREFIX+".remove"], current[PREFIX+".adopt"]
+    for item in (PREFIX, PREFIX+".restore", PREFIX+".adopt", PREFIX+".remove"):
+        if item not in current: continue
         for field in ("title","label"):
             if field in current[item] and item in content:
                 current[item][field] = content[item].get(field)
@@ -323,7 +339,11 @@ def activation(key):
     for path in paths:
         raw = read(path)
         if raw is None:
-            raw = (get_state() or {}).get("before", {}).get(str(path))
+            saved = get_state() or {}
+            raw = saved.get("before", {}).get(str(path))
+            if raw is None and path.parent == DBUSDIR:
+                # A user-only service can be absent even after restoring an adopted baseline.
+                raw = (load("activation.json") or {}).get(str(path))
         validated = checked_service(key, raw)
         if validated: return validated
     fail("No matching installed FileManager1 service found. Install the complete package first.")
@@ -383,7 +403,7 @@ def conflicting_services():
     return result
 
 def plan(key, consent=False, snapshot=None):
-    if not available(key): fail("Selected manager is not installed")
+    if not installed(key): fail("Selected manager is not installed")
     def source(path):
         value = read(path)
         if snapshot is not None: snapshot[str(path)] = value
@@ -456,6 +476,9 @@ def load(name):
     if not hmac.compare_digest(signature, seal(record)):
         fail("Damaged journal")
     value = json.loads(record)
+    if name == "activation.json":
+        validate(value)
+        return value
     for pair in ([value] if name == SAVED else [value, value["saved"]]):
         if pair is None: continue
         validate(pair["before"])
@@ -530,13 +553,59 @@ def notify(message):
     subprocess.run(["notify-send","File Defaults",message], stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=5)
 
+def drift(saved):
+    return bool(saved and (modes(saved["expected"]) != saved["expected_modes"] or
+                           any(read(Path(k)) != v for k,v in saved["expected"].items())))
+
+def localized(en, ru):
+    return ru if (read(CONFIG/"omarchy/language") or "").strip().startswith("ru") else en
+
+def adopt():
+    saved = get_state()
+    if not enabled() or not drift(saved): fail("Selection changed")
+    files = {k: read(Path(k)) for k in saved["expected"]}
+    bits = modes(files)
+    if not confirm(localized(
+            "Use current settings as the new restore point? The old backup will be archived. No desktop settings will change.",
+            "Принять текущие настройки за новую точку восстановления? Старая копия останется в архиве. Настройки рабочего стола не изменятся.")):
+        return False
+    if (get_state() != saved or load(JOURNAL) or not enabled() or modes(files) != bits or
+            any(read(Path(k)) != v for k,v in files.items())):
+        fail("Concurrent edit")
+    # Keep previously displaced user-only activation definitions available.
+    services = load("activation.json") or {}
+    for k,v in saved["before"].items():
+        if Path(k).parent == DBUSDIR and v:
+            services[k] = v
+    write(STATE/("backup-"+os.urandom(12).hex()+".json"), read(STATE/SAVED), None)
+    if services: save("activation.json", services)
+    save(SAVED, dict(before=files, expected=files, before_modes=bits,
+                     expected_modes=bits))
+    notify(localized("New restore point saved.", "Новая точка восстановления сохранена."))
+    return True
+
+def error_message(error):
+    # Only fixed strings are passed to notification helpers.
+    messages = {
+        "Configuration changed": ("Settings changed elsewhere. Choose Use current settings to set a new restore point.",
+                                  "Настройки изменились. Выберите «Принять текущие настройки» для новой точки восстановления."),
+        "Selected manager is not installed": ("File manager unavailable. Check its installation.", "Проверьте установку файлового менеджера."),
+        "No matching installed FileManager1 service found. Install the complete package first.":
+            ("FileManager1 service missing or invalid. Repair the file manager installation.", "Проверьте установку службы FileManager1."),
+        "Recovery required": ("Interrupted change. Run the recovery command in the README.", "Изменение прервано. См. команду recover в README."),
+        "Concurrent edit": ("Settings changed during confirmation. Review them and retry.", "Настройки изменились во время подтверждения. Проверьте их и повторите."),
+        "Edited menu block": ("Menu entries were edited. Check the menu configuration.", "Пункты меню изменены. Проверьте настройки меню."),
+    }
+    reason = str(error) if type(error) is RuntimeError else ""
+    if reason in ("Unexpected canonical service","Unexpected conflicting service","Unrecognized conflicting service"):
+        return localized("Conflicting FileManager1 service. Check D-Bus settings.", "Конфликт FileManager1. Проверьте настройки D-Bus.")
+    return localized(*messages.get(reason, ("Operation blocked. See last-error for details.", "Операция заблокирована. Подробности в last-error.")))
+
 def change(key=None):
     if key and (not enabled() or native_menu()): fail("Plugin disabled or native menu present")
     saved = get_state()
     if not key and not saved: fail("Nothing to restore")
-    if saved and modes(saved["expected"]) != saved["expected_modes"]: fail("Permissions changed")
-    if saved and any(read(Path(path)) != value for path,value in saved["expected"].items()):
-        fail("Configuration changed")
+    if drift(saved): fail("Configuration changed")
     old = {}
     new = plan(key, True, old) if key else saved["before"]
     validate(new)
@@ -558,7 +627,7 @@ def change(key=None):
     else:
         files = "Restore the original files and permissions."
 
-    if key and new == old: return
+    if key and new == old: return True
     message = (label + "\n\nReplace both file shortcuts (including custom bindings), folder MIME, "
                "FileManager1 activation and the FileChooser preference?\n\n" + files +
                "\n\nExisting apps and portals may keep their settings until your next login.")
@@ -567,35 +636,49 @@ def change(key=None):
                    "\n\nЗаменить обе горячие клавиши, включая пользовательские, обработчик папок, "
                    "службу FileManager1 и выбор файлов?\n\n" + files.replace("replace conflicting user services", "заменить конфликтующие пользовательские службы").replace("Restore the original files and permissions.", "Восстановить исходные файлы и права.") +
                    "\n\nДля применения всех изменений потребуется повторный вход.")
-    if not confirm(message): return
+    if not confirm(message): return False
     if key and (not enabled() or native_menu() or plan(key, True) != new): fail("Selection changed")
     transaction(new,old,saved,result,key,old_modes)
-    notify("Saved. Sign in again to activate all changes.")
+    notify(localized("Saved. Sign in again to activate all changes.", "Сохранено. Для применения всех изменений войдите в систему заново."))
+    return True
 
 def unregister():
     raw = read(MENU)
-    if raw:
+    if raw and START in raw:
         if not owned_menu(raw): fail("Edited menu block")
+        if not confirm(localized(
+                "Remove File Manager from Defaults? Current settings will stay in use. Cancel and restore first to undo changes.",
+                "Убрать пункт меню? Текущие настройки сохранятся. Для отката сначала отмените и восстановите прежние настройки.")):
+            return False
+        write(STATE/"declined","1")
         write(MENU,remove_block(raw,START,END),raw)
+    return True
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("verb",choices=["register","offer","unregister","enabled","available","current","can-restore","select","restore","recover"])
+    parser.add_argument("verb",choices=["register","offer","unregister","enabled","available","current","can-restore","can-adopt","adopt","select","restore","recover"])
     parser.add_argument("manager",nargs="?",choices=MANAGERS)
     args = parser.parse_args()
     action, key = args.verb, args.manager
     if action == "enabled": return int(not enabled() or native_menu())
     if action == "available": return int(not (enabled() and not native_menu() and key and available(key)))
     if action == "current": return int(not (key and query() == MANAGERS[key][2]))
-    if action == "can-restore": return int(not (enabled() and get_state()))
-    if action == "offer":
-        if not enabled() or native_menu() or PREFIX in parse_jsonc(read(MENU) or "{}"):
-            return 0
-        if read(STATE/"declined"): return 0
+    if action in ("can-restore","can-adopt"):
+        saved = get_state()
+        return int(not (enabled() and saved and not load(JOURNAL) and
+                        drift(saved) == (action == "can-adopt")))
     if action in ("register","offer"):
-        prompt = "Add Setup → Defaults → File Manager to your Omarchy menu? This only edits omarchy-menu.jsonc."
-        if (read(CONFIG/"omarchy/language") or "").strip().startswith("ru"):
-            prompt = "Добавить пункт «Файловый менеджер» в меню Omarchy? Будет изменён только omarchy-menu.jsonc."
+        original = read(MENU)
+        existing = parse_jsonc(original or "{}")
+        upgrade = PREFIX in existing and PREFIX+".remove" not in existing
+        if action == "offer" and (not enabled() or native_menu() or
+                                  (PREFIX in existing and not upgrade) or read(STATE/"declined")):
+            return 0
+        prompt = localized("Add File Manager to Defaults? Only the menu configuration will change.",
+                           "Добавить файловый менеджер в настройки по умолчанию? Изменится только меню.")
+        if upgrade:
+            prompt = localized("Update the File Manager menu to add recovery and removal actions?",
+                               "Обновить меню файлового менеджера для восстановления и удаления?")
         if not confirm(prompt):
             if action == "offer": write(STATE/"declined","1",None)
             return 0
@@ -608,25 +691,33 @@ def main():
         if not stat.S_ISREG(os.fstat(lock).st_mode): fail("Unsafe lock")
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if action == "recover":
-            if confirm("Undo the interrupted File Defaults transaction?"): recover()
+            if not confirm("Undo the interrupted File Defaults transaction?"): return 0
+            recover()
         elif load(JOURNAL): fail("Recovery required")
-        elif action in ("register","offer"): register()
-        elif action == "unregister": unregister()
-        elif action == "restore": change()
-        elif action == "select" and key: change(key)
+        elif action in ("register","offer"):
+            if read(MENU) != original: fail("Concurrent edit")
+            register()
+            write(STATE/"declined", None)
+        elif action == "unregister":
+            if not unregister(): return 0
+        elif action == "adopt":
+            if not adopt(): return 0
+        elif action == "restore" or (action == "select" and key):
+            if not change(key if action == "select" else None): return 0
         else: fail("Invalid selection")
+        write(STATE/"last-error", None)
     return 0
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,configparser.Error) as error:
-        if len(sys.argv)>1 and sys.argv[1] in ("offer","register","select","restore","recover","unregister"):
+        if len(sys.argv)>1 and sys.argv[1] in ("offer","register","select","restore","recover","unregister","adopt"):
             try:
                 reason = str(error) if type(error) is RuntimeError else type(error).__name__
                 write(STATE/"last-error",reason[:256])
             except (OSError,RuntimeError,ValueError): pass
             print("File Defaults: operation blocked. Check conflicts or pending recovery.",file=sys.stderr)
-            try: notify("Operation blocked. Check conflicts or pending recovery.")
+            try: notify(error_message(error))
             except (OSError,subprocess.SubprocessError): pass
         sys.exit(1)
