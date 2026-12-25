@@ -98,7 +98,7 @@ If another app changes a tracked file or its permissions, File Defaults stops be
 - **Hide the menu** via **Setup → Plugins → Disable Plugin → File Defaults**. Your choice stays in effect.
 - **Uninstall** while the plugin is enabled. To undo your changes, use **Restore previous setup** first. Then choose **File Manager → Remove menu item**, confirm, and finish with **Setup → Plugins → Remove Plugin → File Defaults**.
 
-Removing the menu alone keeps your current settings. The plugin remembers that you removed it, so it won’t ask again on every login.
+Removing the menu alone keeps your current settings. File Defaults remembers your choice for this installation. Reinstalling and enabling the plugin brings back the prompt if the menu is missing. If you declined on 0.1.2 or earlier, you may see one new prompt after updating.
 
 <details>
 <summary>Bring back the menu or recover an interrupted switch</summary>

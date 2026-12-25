@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "kdk.file-defaults",
   "name": "File Defaults",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "k-kostin",
   "description": "Choose the default file manager from Omarchy's own Setup > Defaults menu.",
   "kinds": ["service"],

@@ -322,4 +322,32 @@ class Test(unittest.TestCase):
   self.assertFalse(s.available("folio"))
   self.assertTrue(s.available("strata"))
   self.assertIn("Strata:",s.doctor())
+ def test_old_decline_replaced_once(self):
+  s.write(s.STATE/"declined","1")
+  with patch.object(s,"confirm",return_value=False) as ask:
+   self.cli("offer");self.cli("offer")
+   ask.assert_called_once()
+  self.assertEqual(s.read(s.STATE/"declined"),s.installation_id())
+ def test_reinstall_after_remove(self):
+  folder=s.DATA/"plugin";folder.mkdir(parents=True)
+  with patch.object(s,"SCRIPT",folder/"switcher.py"):
+   self.cli("register");self.cli("unregister")
+   with patch.object(s,"confirm",return_value=True) as ask:
+    self.cli("offer");ask.assert_not_called()
+    folder.rename(s.DATA/"backup");folder.mkdir()
+    self.cli("offer");self.cli("offer")
+    ask.assert_called_once()
+    self.assertIsNone(s.read(s.STATE/"declined"))
+    self.assertIn(s.PREFIX,s.parse_jsonc(s.read(s.MENU)))
+ def test_reinstall_after_decline(self):
+  with patch.object(s,"installation_id",return_value="first"),patch.object(s,"confirm",return_value=False):
+   self.cli("offer")
+  with patch.object(s,"installation_id",return_value="second"):
+   self.cli("offer")
+  self.assertIn(s.PREFIX,s.parse_jsonc(s.read(s.MENU)))
+ def test_activation_waits_for_config(self):
+  with patch.object(s,"enabled",side_effect=[False,True,True,True]),patch.object(s.time,"sleep") as pause:
+   self.cli("offer")
+   pause.assert_any_call(0.1)
+  self.assertIn(s.PREFIX,s.parse_jsonc(s.read(s.MENU)))
 if __name__=='__main__':unittest.main()

@@ -273,7 +273,7 @@ def linked_config():
     return False
 
 def doctor():
-    lines = ["File Defaults 0.1.2"]
+    lines = ["File Defaults 0.1.3"]
     for key, (label, exe, desktop, _, _) in MANAGERS.items():
         if not detected(key):
             lines.append(label + ": not detected")
@@ -656,9 +656,11 @@ def transaction(new, old, saved, result, manager=None, old_modes=None):
         raise
 
 def confirm(message):
-    return subprocess.run(["zenity","--question","--title=File Defaults","--no-markup",
+    result = subprocess.run(["zenity","--question","--title=File Defaults","--no-markup",
                            "--text="+message], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    if result not in (0, 1): fail("Confirmation unavailable")
+    return result == 0
 
 def notify(message):
     subprocess.run(["notify-send","File Defaults",message], stdout=subprocess.DEVNULL,
@@ -756,6 +758,23 @@ def change(key=None):
     notify(localized("Saved. Sign in again to activate all changes.", "Сохранено. Для применения всех изменений войдите в систему заново."))
     return True
 
+def installation_id():
+    # The plugin directory survives git updates, but is replaced on reinstall.
+    # Birth time distinguishes reused inodes. Never write into the checkout.
+    folder = SCRIPT.parent
+    birth = subprocess.check_output(
+        ["/usr/bin/stat", "--format=%w", "--", "."], cwd=folder,
+        env={"LC_ALL": "C", "TZ": "UTC"}, timeout=3).strip()
+    if birth == b"-":
+        # Filesystems without btime can reuse the same directory inode.
+        # A fresh clone creates a new local Git config even for the same SHA.
+        config = folder/".git"/"config"
+        if config.is_file():
+            birth = str(config.stat().st_ctime_ns).encode()
+        else:
+            birth = str(SCRIPT.stat().st_ctime_ns).encode()
+    return hashlib.sha256(str(folder.stat().st_ino).encode()+b":"+birth).hexdigest()
+
 def unregister():
     raw = read(MENU)
     if raw and START in raw:
@@ -764,7 +783,7 @@ def unregister():
                 "Remove File Manager from Defaults? Current settings will stay in use. Cancel and restore first to undo changes.",
                 "Убрать пункт меню? Текущие настройки сохранятся. Для отката сначала отмените и восстановите прежние настройки.")):
             return False
-        write(STATE/"declined","1")
+        write(STATE/"declined",installation_id())
         write(MENU,remove_block(raw,START,END),raw)
     return True
 
@@ -805,16 +824,24 @@ def main():
         original = read(MENU)
         existing = parse_jsonc(original or "{}")
         upgrade = PREFIX in existing and PREFIX+".doctor" not in existing
-        if action == "offer" and (not enabled() or native_menu() or
-                                  (PREFIX in existing and not upgrade) or read(STATE/"declined")):
-            return 0
+        if action == "offer":
+            if PREFIX in existing and not upgrade: return 0
+            previous = read(STATE/"declined")
+            identity = installation_id()
+            if previous == identity: return 0
+            # Shell can inject the manifest before shell.json is persisted.
+            for _ in range(20):
+                if enabled(): break
+                time.sleep(0.1)
+            if not enabled() or native_menu(): return 0
         prompt = localized("Add File Manager to Defaults? Only the menu configuration will change.",
                            "Добавить файловый менеджер в настройки по умолчанию? Изменится только меню.")
         if upgrade:
             prompt = localized("Update the File Manager menu to show diagnostics and incomplete installations?",
                                "Обновить меню файлового менеджера для диагностики установленных программ?")
         if not confirm(prompt):
-            if action == "offer": write(STATE/"declined","1",None)
+            if action == "offer" and installation_id() == identity and read(MENU) == original:
+                write(STATE/"declined",identity,previous)
             return 0
     fd = parent(STATE/"lock", True)
     try:
@@ -829,6 +856,7 @@ def main():
             recover()
         elif load(JOURNAL): fail("Recovery required")
         elif action in ("register","offer"):
+            if action == "offer" and installation_id() != identity: fail("Concurrent edit")
             if read(MENU) != original: fail("Concurrent edit")
             register()
             write(STATE/"declined", None)
