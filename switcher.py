@@ -29,7 +29,9 @@ PICKER = "org.freedesktop.impl.portal.FileChooser"
 MANAGERS = {
     "folio": ("Folio", "folio", "folio.desktop", "folio",
               ["org.omarchy.folio.FileManager1.service", "org.freedesktop.FileManager1.service"]),
-    "flea": ("Flea", "flea", "com.thisisgm.flea.desktop", "flea", ["com.thisisgm.flea.FileManager1.service"]),
+    # `flea --default` writes the canonical service itself, so both names are candidates.
+    "flea": ("Flea", "flea", "com.thisisgm.flea.desktop", "flea",
+             ["com.thisisgm.flea.FileManager1.service", BUS + ".service"]),
     "strata": ("Strata", "strata", "io.github.lgse.Strata.desktop", "strata", ["io.github.lgse.Strata.FileManager1.service"]),
     "nautilus": ("Nautilus", "nautilus", "org.gnome.Nautilus.desktop", "gtk", ["org.freedesktop.FileManager1.service", "org.gnome.Nautilus.FileManager1.service"]),
 }
@@ -363,7 +365,9 @@ def checked_service(key, raw):
                    "flea":[], "nautilus":["--gapplication-service"]}
         if shlex.split(exec_str)[1:] != allowed[key] or not re.fullmatch(r"/[a-zA-Z0-9_./+-]+(?: --[a-z-]+)?",exec_str):
             return None
-        if key == "flea" and exe != "/usr/lib/flea/flea-filemanager1": return None
+        # Packaged under /usr/lib/flea, or the user installer's ~/.local/share/flea/versions/*/lib.
+        if key == "flea" and Path(os.path.realpath(exe)).parts[-3:] != ("lib","flea","flea-filemanager1"):
+            return None
         if key != "flea" and exe != shutil.which(executable): return None
         return "[D-BUS Service]\nName="+BUS+"\nExec="+exec_str+"\n"
     except (ValueError, KeyError, OSError, configparser.Error, IndexError):

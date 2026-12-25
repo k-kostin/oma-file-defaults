@@ -168,6 +168,18 @@ class Test(unittest.TestCase):
    s.write(path,invalid)
    self.assertFalse(s.available("strata"))
    with self.assertRaisesRegex(RuntimeError,"No matching"):s.change("strata")
+ def test_user_installed_flea(self):
+  exe=s.DATA/'flea/versions/0.6.1/lib/flea/flea-filemanager1'
+  s.write(exe,'#!/bin/sh\n')
+  name=s.MANAGERS['flea'][4][0]
+  s.write(s.ROOTS[1]/'dbus-1/services'/name,None)
+  s.write(s.DBUSDIR/name,f'[D-BUS Service]\nName={s.BUS}\nExec={exe}\n')
+  self.assertTrue(s.available('flea'))
+  self.assertIn(str(exe),s.activation('flea'))
+  for bad in ('/usr/bin/flea-filemanager1','/usr/lib/flea/other'):
+   s.write(s.DBUSDIR/name,f'[D-BUS Service]\nName={s.BUS}\nExec={bad}\n')
+   self.assertFalse(s.available('flea'))
+
  def test_last_error(self):
   path=s.STATE/"last-error";s.write(path,"old")
   self.cli("available","folio")
