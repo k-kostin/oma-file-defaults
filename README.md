@@ -18,6 +18,6 @@ Use Restore previous setup before removal. If interrupted, run the same helper w
 
 ## Testing
 
-Run python3 -B -m unittest discover -s tests. The screenshot uses the stock menu in an isolated headless Sway session. Isolated tests exercised Folio, Flea, Strata and an unpacked Nautilus with GTK, plus Chromium Show in folder with Folio. The service prompt was tested with an injected manifest. Full Omarchy enable/disable, physical Hyprland shortcuts and a fresh desktop login still need verification.
+Run python3 -B -m unittest discover -s tests. The screenshot uses the stock menu in an isolated headless Sway session. Isolated tests exercised Folio, Flea, Strata and an unpacked Nautilus with GTK, plus Chromium Show in folder with Folio. The stock Omarchy shell enabled, disabled and re-enabled the plugin. After starting a fresh D-Bus session, shell and nested Hyprland 0.57.2, a virtual keyboard triggered both shortcuts and Folio opened the expected directories. The test compositor used a compatibility adapter for the parent Sway xdg_wm_base v5 interface. GTK cancellation was verified by clicking Cancel. A full PAM login and physical keyboard were outside this test.
 
 MIT, subject to owner approval before publication.
