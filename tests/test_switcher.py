@@ -11,7 +11,7 @@ class Test(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); h=Path(self.tmp.name)
   c=h/'config';d=h/'data';state=h/'state';sysdata=h/'system'
-  self.p=patch.multiple(s,CONFIG=c,DATA=d,STATE=state,ROOTS=[d,sysdata],MENU=c/'omarchy/extensions/omarchy-menu.jsonc',SHELL=c/'omarchy/shell.json',BINDINGS=c/'hypr/bindings.lua',PORTAL=c/'xdg-desktop-portal/hyprland-portals.conf',MIMEFILE=c/'mimeapps.list',DBUSDIR=d/'dbus-1/services',SERVICE=d/'dbus-1/services'/f'{s.BUS}.service')
+  self.p=patch.multiple(s,HOME=h,CONFIG=c,DATA=d,STATE=state,ROOTS=[d,sysdata],MENU=c/'omarchy/extensions/omarchy-menu.jsonc',SHELL=c/'omarchy/shell.json',BINDINGS=c/'hypr/bindings.lua',PORTAL=c/'xdg-desktop-portal/hyprland-portals.conf',MIMEFILE=c/'mimeapps.list',DBUSDIR=d/'dbus-1/services',SERVICE=d/'dbus-1/services'/f'{s.BUS}.service')
   self.p.start();self.addCleanup(self.p.stop)
   s.write(s.SHELL,json.dumps({'plugins':[{'id':s.ID}]}))
   s.write(s.BINDINGS,'-- My binds\no.bind("SUPER + T", "Terminal", "kitty")\n')
@@ -265,12 +265,31 @@ class Test(unittest.TestCase):
   self.assertFalse(s.same_install("flea",str(fake),s.DATA/"wrong/bin/flea"))
  def test_diagnostics_private(self):
   self.standalone()
-  s.BINDINGS.unlink();s.BINDINGS.symlink_to(s.MIMEFILE)
-  self.assertIn("symlink",s.doctor())
   self.assertIn("multiple",s.doctor())
   self.assertNotIn(str(s.DATA.parent),s.doctor())
-  with self.assertRaisesRegex(RuntimeError,"Linked configuration"):s.change("folio")
+ def test_symlinked_settings_switch(self):
+  # Dotfiles setups symlink managed settings; switching follows the link and
+  # keeps it, editing the real file the link points to.
+  real=s.DATA/"dotfiles"/"bindings.lua"
+  content=s.read(s.BINDINGS)
+  s.write(real,content);s.BINDINGS.unlink();s.BINDINGS.symlink_to(real)
+  s.change("folio")
+  self.assertTrue(s.BINDINGS.is_symlink())
+  self.assertEqual(s.read(s.BINDINGS),s.read(real))
+  self.assertEqual(s.read(real).count(s.BSTART),1)
+  self.assertIn("folio.desktop",s.read(s.MIMEFILE))
+  s.change()
+  self.assertTrue(s.BINDINGS.is_symlink())
+  self.assertEqual(s.read(real),content)
+ def test_broken_symlink_reports_missing(self):
+  s.BINDINGS.unlink();s.BINDINGS.symlink_to(s.DATA/"dotfiles"/"bindings.lua")
+  with self.assertRaisesRegex(RuntimeError,"Expected Omarchy Lua bindings"):s.change("folio")
   self.assertIsNone(s.get_state())
+ def test_directory_symlink_still_refused(self):
+  # parent() opens every path part with O_NOFOLLOW, so a symlinked directory
+  # in the path stays refused even though a symlinked file is followed.
+  link=s.DATA/"linked";link.parent.mkdir(exist_ok=True);link.symlink_to(s.CONFIG)
+  with self.assertRaises(OSError):s.write(link/"other","test")
  def test_empty_menu(self):
   with patch.object(s,"ROOTS",[]),patch.object(s.shutil,"which",return_value=None):
    self.assertEqual(self.cli("empty"),0)
@@ -350,4 +369,96 @@ class Test(unittest.TestCase):
    self.cli("offer")
    pause.assert_any_call(0.1)
   self.assertIn(s.PREFIX,s.parse_jsonc(s.read(s.MENU)))
+ def redirect(self,path,name):
+  target=s.HOME/"my dotfiles"/name
+  target.parent.mkdir(exist_ok=True)
+  path.rename(target)
+  path.symlink_to(os.path.relpath(target,path.parent))
+  return target
+ def test_relative_renamed_targets(self):
+  original={}
+  for i,path in enumerate(s.settings()):
+   target=self.redirect(path,f"custom {i}")
+   target.chmod(0o640)
+   original[path]=(path.readlink(),path.read_bytes())
+   s.write(target.with_name(path.name),"keep")
+  s.change("strata");s.change("flea")
+  self.assertIn(s.BSTART,s.BINDINGS.read_text())
+  self.assertIn("flea.desktop",s.MIMEFILE.read_text())
+  self.assertIn("FileChooser",s.PORTAL.read_text())
+  s.change()
+  for path,(link,content) in original.items():
+   self.assertEqual((path.readlink(),path.read_bytes()),(link,content))
+   self.assertEqual(path.stat().st_mode & 0o777,0o640)
+   self.assertEqual(path.resolve().with_name(path.name).read_text(),"keep")
+ def repoint(self,path):
+  other=path.resolve().with_name("other")
+  other.write_bytes(path.read_bytes());other.chmod(path.stat().st_mode&0o777)
+  path.unlink();path.symlink_to(other)
+  return other
+ def test_same_content_retarget_before_restore(self):
+  target=self.redirect(s.BINDINGS,"original")
+  s.change("folio")
+  content=target.read_bytes()
+  other=self.repoint(s.BINDINGS)
+  self.assertEqual(self.cli("can-restore"),1)
+  with self.assertRaisesRegex(RuntimeError,"Configuration changed"):s.change()
+  self.assertEqual(other.read_bytes(),content)
+  s.BINDINGS.unlink();s.BINDINGS.symlink_to(target)
+  s.change()
+  self.assertNotIn(s.BSTART,target.read_text())
+  self.assertEqual(other.read_bytes(),content)
+ def test_retarget_during_confirm(self):
+  self.redirect(s.MIMEFILE,"mime")
+  with patch.object(s,"confirm",side_effect=lambda msg:self.repoint(s.MIMEFILE)):
+   with self.assertRaisesRegex(RuntimeError,"link changed"):s.change("flea")
+  self.assertIsNone(s.get_state())
+  self.assertIsNone(s.read(s.SERVICE))
+ def test_retarget_interrupted_write(self):
+  target=self.redirect(s.BINDINGS,"original")
+  before=target.read_text()
+  with patch.object(s,"query",side_effect=lambda:self.repoint(s.BINDINGS)):
+   with self.assertRaisesRegex(RuntimeError,"link changed"):s.change("flea")
+  self.assertIsNotNone(s.load(s.JOURNAL))
+  with self.assertRaisesRegex(RuntimeError,"link changed"):s.recover()
+  other=s.BINDINGS.resolve()
+  s.BINDINGS.unlink();s.BINDINGS.symlink_to(target)
+  s.recover()
+  self.assertEqual(target.read_text(),before)
+  self.assertIn(s.BSTART,other.read_text())
+ def test_private_and_service_links(self):
+  target=s.HOME/"file";target.write_text("unchanged")
+  for path in (s.MENU,s.SERVICE,s.STATE/"key",s.STATE/s.JOURNAL,s.STATE/"last-error"):
+   path.parent.mkdir(parents=True,exist_ok=True)
+   path.symlink_to(target)
+   with self.assertRaises(OSError):s.read(path)
+   with self.assertRaises(OSError):s.write(path,"new")
+   self.assertEqual(target.read_text(),"unchanged")
+ def test_broken_links_do_not_create(self):
+  for path in (s.MIMEFILE,s.PORTAL):
+   path.unlink();path.symlink_to(s.HOME/"missing")
+   with self.assertRaisesRegex(RuntimeError,"Broken"):s.change("strata")
+   self.assertFalse((s.HOME/"missing").exists())
+   path.unlink()
+ def test_protected_targets(self):
+  s.BINDINGS.unlink()
+  for target in (Path("/etc/hosts"),s.MIMEFILE,s.STATE/"key",s.SERVICE):
+   s.BINDINGS.symlink_to(target)
+   with self.assertRaisesRegex(RuntimeError,"Unsupported link"):s.change("folio")
+   s.BINDINGS.unlink()
+ def test_nested_links(self):
+  target=self.redirect(s.BINDINGS,"original")
+  alias=s.HOME/"alias";alias.symlink_to(target.parent)
+  s.BINDINGS.unlink();s.BINDINGS.symlink_to(alias/target.name)
+  with self.assertRaisesRegex(RuntimeError,"Unsupported link"):s.change("folio")
+ def test_duplicate_link_destination(self):
+  target=self.redirect(s.BINDINGS,"original")
+  s.PORTAL.unlink();s.PORTAL.symlink_to(target)
+  with self.assertRaisesRegex(RuntimeError,"Duplicate"):s.change("folio")
+ def test_old_state_does_not_authorize_link(self):
+  s.change("folio")
+  saved=s.get_state();saved.pop("links");s.save(s.SAVED,saved)
+  self.assertFalse(s.drift(saved))
+  self.redirect(s.BINDINGS,"original")
+  self.assertTrue(s.drift(saved))
 if __name__=='__main__':unittest.main()

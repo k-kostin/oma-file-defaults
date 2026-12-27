@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native Omarchy menu extension. No package installs or privileged operations."""
 import argparse
+import errno
 import configparser
 import fcntl
 import json
@@ -90,8 +91,66 @@ def read_at(fd, name):
             fail("File too large")
         return data.decode()
 
+def settings():
+    return (BINDINGS, MIMEFILE, PORTAL)
+
+def follow(path):
+    # Only the three user settings can be links. Neither D-Bus activation
+    # nor the menu, backups, key or journal may redirect reads or writes.
+    path = Path(path)
+    if path not in settings():
+        return path
+    try:
+        fd = parent(path)
+    except FileNotFoundError:
+        return path
+    try:
+        try:
+            raw = os.readlink(path.name, dir_fd=fd)
+        except OSError as error:
+            if error.errno in (errno.EINVAL, errno.ENOENT):
+                return path
+            raise
+    finally:
+        os.close(fd)
+    # Check components before collapsing '..' so even a detour via a
+    # linked directory cannot change the path's meaning.
+    target = path.parent / raw
+    cursor = Path("/")
+    for part in target.parts[1:]:
+        cursor = cursor.parent if part == ".." else cursor/part
+        if cursor.is_symlink():
+            fail("Unsupported link target")
+    target = cursor
+    if (not target.is_relative_to(HOME) or target in (*settings(), MENU, SHELL) or
+            any(target.is_relative_to(root) for root in (STATE, DBUSDIR, SCRIPT.parent))):
+        fail("Unsupported link target")
+    try:
+        actual = path.resolve(strict=True)
+    except FileNotFoundError:
+        if path == BINDINGS: fail("Expected Omarchy Lua bindings; no bindings.lua")
+        fail("Broken configuration link")
+    if actual != target:
+        fail("Unsupported link target")
+    return target
+
+def link_targets():
+    targets = {}
+    for path in settings():
+        target = follow(path)
+        if target != path:
+            if target in map(Path, targets.values()):
+                fail("Duplicate link target")
+            targets[str(path)] = str(target)
+    return targets
+
+def check_links(targets):
+    if link_targets() != targets:
+        fail("Configuration link changed")
+
 def read(path):
     try:
+        path = follow(path)
         fd = parent(path)
     except FileNotFoundError:
         return None
@@ -102,6 +161,7 @@ def read(path):
 
 def permissions(path):
     try:
+        path = follow(path)
         fd = parent(path)
     except FileNotFoundError:
         return None
@@ -125,17 +185,22 @@ def permissions(path):
 def modes(files):
     return {path:permissions(Path(path)) for path in files}
 
-def write(path, content, expected=..., mode=None):
-    fd = parent(path, True)
+def write(path, content, expected=..., mode=None, *, targets=None):
+    target = follow(path)
+    if targets is not None and str(target) != targets.get(str(path), str(path)):
+        fail("Configuration link changed")
+    fd = parent(target, target == path)
     temp = None
     try:
-        old = read_at(fd, path.name)
+        old = read_at(fd, target.name)
+        if target != path and (old is None or content is None):
+            fail("Broken configuration link")
         if expected is not ... and old != expected:
             fail("Concurrent edit")
         if old == content:
             return
         if old is not None:
-            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            info = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
             if info.st_uid != os.getuid() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
                 fail("Unsafe target")
         if content is not None:
@@ -151,16 +216,16 @@ def write(path, content, expected=..., mode=None):
                 if mode is not None or old is not None:
                     os.fchmod(handle, mode if mode is not None else stat.S_IMODE(info.st_mode))
                 os.fsync(handle)
-        if read_at(fd, path.name) != old:
+        if follow(path) != target or read_at(fd, target.name) != old:
             fail("Concurrent edit")
         if content is None:
-            os.unlink(path.name, dir_fd=fd)
+            os.unlink(target.name, dir_fd=fd)
         elif old is None:
-            os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.link(temp, target.name, src_dir_fd=fd, dst_dir_fd=fd)
             os.unlink(temp, dir_fd=fd)
             temp = None
         else:
-            os.replace(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.replace(temp, target.name, src_dir_fd=fd, dst_dir_fd=fd)
             temp = None
         os.fsync(fd)
     finally:
@@ -266,14 +331,8 @@ def same_install(key, exe, app):
             return True
     return False
 
-def linked_config():
-    for path in (BINDINGS, MIMEFILE, PORTAL, SERVICE, MENU):
-        if any(part.is_symlink() for part in (path, *path.parents)):
-            return True
-    return False
-
 def doctor():
-    lines = ["File Defaults 0.1.3"]
+    lines = ["File Defaults 0.1.4"]
     for key, (label, exe, desktop, _, _) in MANAGERS.items():
         if not detected(key):
             lines.append(label + ": not detected")
@@ -295,8 +354,14 @@ def doctor():
             lines.append(f"{label}: {source} | FileManager1: {service} | chooser: {chooser}")
         except PROBE_ERRORS:
             lines.append(label + ": invalid installation or configuration")
-    if linked_config():
-        lines.append("Blocked: symlinked configuration. Use regular files for managed settings.")
+    try:
+        links = link_targets()
+        for path in settings():
+            if str(path) in links:
+                permissions(path)
+                lines.append(path.name + ": linked file")
+    except PROBE_ERRORS:
+        lines.append("Check settings: broken, unsafe or unsupported link.")
     return "\n".join(lines)
 
 def query():
@@ -610,6 +675,8 @@ def get_state():
 def recover():
     pending = load(JOURNAL)
     if not pending: return
+    targets = pending.get("links", {})
+    check_links(targets)
     for target, original in pending["before"].items():
         path = Path(target)
         observed = (read(path), permissions(path))
@@ -622,11 +689,13 @@ def recover():
         if current == original: continue
         if current != pending["expected"][target]:
             fail("External modification during recovery")
-        write(path, original, current, pending["before_modes"][target])
+        write(path, original, current, pending["before_modes"][target], targets=targets)
+    check_links(targets)
     save(SAVED, pending["saved"])
     save(JOURNAL, None)
 
-def transaction(new, old, saved, result, manager=None, old_modes=None):
+def transaction(new, old, saved, result, manager=None, old_modes=None, *, targets):
+    check_links(targets)
     validate(new)
     if not read(STATE/"key"):
         write(STATE/"key", os.urandom(32).hex(), None)
@@ -637,18 +706,20 @@ def transaction(new, old, saved, result, manager=None, old_modes=None):
                  for path,value in new.items()}
     if not manager: new_modes = saved["before_modes"]
     if result:
+        result["links"] = targets
         result["before_modes"] = {**old_modes, **(saved or {}).get("before_modes",{})}
         result["expected_modes"] = {**(saved or {}).get("expected_modes",{}), **new_modes}
-    save(JOURNAL, {"before":old, "expected":new, "saved":saved,
+    save(JOURNAL, {"links":targets, "before":old, "expected":new, "saved":saved,
                    "before_modes":old_modes, "expected_modes":new_modes})
     try:
         for path, content in new.items():
-            write(Path(path), content, old[path], new_modes[path])
+            write(Path(path), content, old[path], new_modes[path], targets=targets)
         if manager and query() != MANAGERS[manager][2]:
             fail("Folder preference overridden")
         if any(read(Path(path)) != content for path, content in new.items()):
             fail("Concurrent edit")
         if modes(new) != new_modes: fail("Permissions changed")
+        check_links(targets)
         save(SAVED, result)
         save(JOURNAL, None)
     except BaseException:
@@ -667,7 +738,7 @@ def notify(message):
                    stderr=subprocess.DEVNULL, timeout=5)
 
 def drift(saved):
-    return bool(saved and (modes(saved["expected"]) != saved["expected_modes"] or
+    return bool(saved and (link_targets() != saved.get("links", {}) or modes(saved["expected"]) != saved["expected_modes"] or
                            any(read(Path(k)) != v for k,v in saved["expected"].items())))
 
 def localized(en, ru):
@@ -676,6 +747,7 @@ def localized(en, ru):
 def adopt():
     saved = get_state()
     if not enabled() or not drift(saved): fail("Selection changed")
+    targets = link_targets()
     files = {k: read(Path(k)) for k in saved["expected"]}
     bits = modes(files)
     if not confirm(localized(
@@ -685,6 +757,7 @@ def adopt():
     if (get_state() != saved or load(JOURNAL) or not enabled() or modes(files) != bits or
             any(read(Path(k)) != v for k,v in files.items())):
         fail("Concurrent edit")
+    check_links(targets)
     # Keep previously displaced user-only activation definitions available.
     services = load("activation.json") or {}
     for k,v in saved["before"].items():
@@ -692,7 +765,7 @@ def adopt():
             services[k] = v
     write(STATE/("backup-"+os.urandom(12).hex()+".json"), read(STATE/SAVED), None)
     if services: save("activation.json", services)
-    save(SAVED, dict(before=files, expected=files, before_modes=bits,
+    save(SAVED, dict(links=targets, before=files, expected=files, before_modes=bits,
                      expected_modes=bits))
     notify(localized("New restore point saved.", "Новая точка восстановления сохранена."))
     return True
@@ -700,8 +773,6 @@ def adopt():
 def error_message(error):
     # Only fixed strings are passed to notification helpers.
     messages = {
-        "Linked configuration": ("Symlinked settings are read-only here. Use regular files for managed settings.",
-                                 "Настройки содержат символьные ссылки. Для переключения нужны обычные файлы."),
         "Configuration changed": ("Settings changed elsewhere. Choose Use current settings to set a new restore point.",
                                   "Настройки изменились. Выберите «Принять текущие настройки» для новой точки восстановления."),
         "Selected manager is not installed": ("File manager unavailable. Check its installation.", "Проверьте установку файлового менеджера."),
@@ -712,15 +783,19 @@ def error_message(error):
         "Edited menu block": ("Menu entries were edited. Check the menu configuration.", "Пункты меню изменены. Проверьте настройки меню."),
     }
     reason = str(error) if type(error) is RuntimeError else ""
+    if reason in ("Unsupported link target","Broken configuration link","Duplicate link target",
+                  "Configuration link changed","Expected Omarchy Lua bindings; no bindings.lua"):
+        return localized("Check settings files and link targets before retrying.",
+                         "Проверьте файлы настроек и цели ссылок.")
     if reason in ("Unexpected canonical service","Unexpected conflicting service","Unrecognized conflicting service"):
         return localized("Conflicting FileManager1 service. Check D-Bus settings.", "Конфликт FileManager1. Проверьте настройки D-Bus.")
     return localized(*messages.get(reason, ("Operation blocked. See last-error for details.", "Операция заблокирована. Подробности в last-error.")))
 
 def change(key=None):
-    if linked_config(): fail("Linked configuration")
     if key and (not enabled() or native_menu()): fail("Plugin disabled or native menu present")
     saved = get_state()
     if not key and not saved: fail("Nothing to restore")
+    targets = link_targets()
     if drift(saved): fail("Configuration changed")
     old = {}
     new = plan(key, True, old) if key else saved["before"]
@@ -752,9 +827,13 @@ def change(key=None):
                    "\n\nЗаменить обе горячие клавиши, включая пользовательские, обработчик папок, "
                    "службу FileManager1 и выбор файлов?\n\n" + files.replace("replace conflicting user services", "заменить конфликтующие пользовательские службы").replace("Restore the original files and permissions.", "Восстановить исходные файлы и права.") +
                    "\n\nДля применения всех изменений потребуется повторный вход.")
+    if targets:
+        message += localized("\nLinked settings will update the original dotfiles.",
+                             "\nИзменятся исходные файлы, на которые ведут ссылки.")
     if not confirm(message): return False
+    check_links(targets)
     if key and (not enabled() or native_menu() or plan(key, True) != new): fail("Selection changed")
-    transaction(new,old,saved,result,key,old_modes)
+    transaction(new,old,saved,result,key,old_modes,targets=targets)
     notify(localized("Saved. Sign in again to activate all changes.", "Сохранено. Для применения всех изменений войдите в систему заново."))
     return True
 
@@ -876,7 +955,7 @@ if __name__ == "__main__":
     except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,configparser.Error) as error:
         if len(sys.argv)>1 and sys.argv[1] in ("offer","register","select","restore","recover","unregister","adopt"):
             try:
-                reason = str(error) if type(error) is RuntimeError else type(error).__name__
+                reason = str(error) or type(error).__name__
                 write(STATE/"last-error",reason[:256])
             except (OSError,RuntimeError,ValueError): pass
             print("File Defaults: operation blocked. Check conflicts or pending recovery.",file=sys.stderr)

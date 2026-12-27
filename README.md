@@ -80,7 +80,21 @@ The report shows installation type, duplicate candidates, FileManager1 availabil
 
 - **Multiple installs** — check which copy your desktop entry launches. Use its matching service files.
 - **Missing or mismatched** — repair the installation before switching. File Defaults won't combine a standalone launcher with another version’s helper.
-- **Symlinked settings** — switching is blocked to protect your dotfiles. Executable links such as Flea’s `current` are supported separately.
+### Using dotfiles
+
+File Defaults supports **one direct file symlink** for each of these settings, including relative links, spaces and renamed targets.
+
+| Setting | Example target |
+| --- | --- |
+| `~/.config/hypr/bindings.lua` | `~/.dotfiles/hypr/keys.lua` |
+| `~/.config/mimeapps.list` | `~/.dotfiles/desktop/folders.list` |
+| `~/.config/xdg-desktop-portal/hyprland-portals.conf` | `~/.dotfiles/desktop/portals.conf` |
+
+Switching updates the actual dotfiles and preserves the links. If your dotfiles are in Git, expect local changes there. **Restore previous setup** writes back the original contents and permission bits.
+
+Each link must point to a different existing regular file you own under your home directory. Linked directories, chained or broken links, hard links and links to plugin state are unsupported. Menu, service and journal files must remain regular files. Run **Diagnostics** to check your setup.
+
+If you redirect a link, restore its previous target before rolling back, even if the new file has identical contents. To keep the new arrangement instead, choose **Use current settings** after checking the new files. For an interrupted transaction, put the original links back before running recovery.
 
 Tested with packaged Folio and Flea, the official Flea 0.6.1 standalone layout, a user-local Strata installation and Nautilus with GTK. Flatpak, AppImage and arbitrary launcher wrappers are outside the supported layouts.
 
@@ -130,6 +144,6 @@ Backups, archived restore points, saved service definitions and transaction reco
 
 </details>
 
-Thanks to [@dealenx](https://github.com/dealenx) for the [original standalone Flea fix](https://github.com/k-kostin/oma-file-defaults/pull/1).
+Thanks to [@dealenx](https://github.com/dealenx) for the [standalone Flea fix](https://github.com/k-kostin/oma-file-defaults/pull/1) and [dotfiles support](https://github.com/k-kostin/oma-file-defaults/pull/3).
 
 [MIT license](LICENSE) · [Report a problem](https://github.com/k-kostin/oma-file-defaults/issues)
