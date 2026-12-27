@@ -90,9 +90,15 @@ def read_at(fd, name):
             fail("File too large")
         return data.decode()
 
+def follow(path):
+    # A managed file may be a symlink (dotfiles): write through it and keep
+    # the link. write() still verifies the target's owner, type and link count.
+    path = Path(path)
+    return Path(os.path.realpath(path)) if path.is_symlink() else path
+
 def read(path):
     try:
-        fd = parent(path)
+        fd = parent(follow(path))
     except FileNotFoundError:
         return None
     try:
@@ -102,7 +108,7 @@ def read(path):
 
 def permissions(path):
     try:
-        fd = parent(path)
+        fd = parent(follow(path))
     except FileNotFoundError:
         return None
     try:
@@ -126,16 +132,17 @@ def modes(files):
     return {path:permissions(Path(path)) for path in files}
 
 def write(path, content, expected=..., mode=None):
-    fd = parent(path, True)
+    target = follow(path)
+    fd = parent(target, True)
     temp = None
     try:
-        old = read_at(fd, path.name)
+        old = read_at(fd, target.name)
         if expected is not ... and old != expected:
             fail("Concurrent edit")
         if old == content:
             return
         if old is not None:
-            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            info = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
             if info.st_uid != os.getuid() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
                 fail("Unsafe target")
         if content is not None:
@@ -151,16 +158,16 @@ def write(path, content, expected=..., mode=None):
                 if mode is not None or old is not None:
                     os.fchmod(handle, mode if mode is not None else stat.S_IMODE(info.st_mode))
                 os.fsync(handle)
-        if read_at(fd, path.name) != old:
+        if read_at(fd, target.name) != old:
             fail("Concurrent edit")
         if content is None:
-            os.unlink(path.name, dir_fd=fd)
+            os.unlink(target.name, dir_fd=fd)
         elif old is None:
-            os.link(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.link(temp, target.name, src_dir_fd=fd, dst_dir_fd=fd)
             os.unlink(temp, dir_fd=fd)
             temp = None
         else:
-            os.replace(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.replace(temp, target.name, src_dir_fd=fd, dst_dir_fd=fd)
             temp = None
         os.fsync(fd)
     finally:
@@ -266,12 +273,6 @@ def same_install(key, exe, app):
             return True
     return False
 
-def linked_config():
-    for path in (BINDINGS, MIMEFILE, PORTAL, SERVICE, MENU):
-        if any(part.is_symlink() for part in (path, *path.parents)):
-            return True
-    return False
-
 def doctor():
     lines = ["File Defaults 0.1.3"]
     for key, (label, exe, desktop, _, _) in MANAGERS.items():
@@ -295,8 +296,6 @@ def doctor():
             lines.append(f"{label}: {source} | FileManager1: {service} | chooser: {chooser}")
         except PROBE_ERRORS:
             lines.append(label + ": invalid installation or configuration")
-    if linked_config():
-        lines.append("Blocked: symlinked configuration. Use regular files for managed settings.")
     return "\n".join(lines)
 
 def query():
@@ -700,8 +699,6 @@ def adopt():
 def error_message(error):
     # Only fixed strings are passed to notification helpers.
     messages = {
-        "Linked configuration": ("Symlinked settings are read-only here. Use regular files for managed settings.",
-                                 "Настройки содержат символьные ссылки. Для переключения нужны обычные файлы."),
         "Configuration changed": ("Settings changed elsewhere. Choose Use current settings to set a new restore point.",
                                   "Настройки изменились. Выберите «Принять текущие настройки» для новой точки восстановления."),
         "Selected manager is not installed": ("File manager unavailable. Check its installation.", "Проверьте установку файлового менеджера."),
@@ -717,7 +714,6 @@ def error_message(error):
     return localized(*messages.get(reason, ("Operation blocked. See last-error for details.", "Операция заблокирована. Подробности в last-error.")))
 
 def change(key=None):
-    if linked_config(): fail("Linked configuration")
     if key and (not enabled() or native_menu()): fail("Plugin disabled or native menu present")
     saved = get_state()
     if not key and not saved: fail("Nothing to restore")
@@ -876,7 +872,7 @@ if __name__ == "__main__":
     except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError,configparser.Error) as error:
         if len(sys.argv)>1 and sys.argv[1] in ("offer","register","select","restore","recover","unregister","adopt"):
             try:
-                reason = str(error) if type(error) is RuntimeError else type(error).__name__
+                reason = str(error) or type(error).__name__
                 write(STATE/"last-error",reason[:256])
             except (OSError,RuntimeError,ValueError): pass
             print("File Defaults: operation blocked. Check conflicts or pending recovery.",file=sys.stderr)

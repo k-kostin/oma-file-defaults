@@ -265,12 +265,31 @@ class Test(unittest.TestCase):
   self.assertFalse(s.same_install("flea",str(fake),s.DATA/"wrong/bin/flea"))
  def test_diagnostics_private(self):
   self.standalone()
-  s.BINDINGS.unlink();s.BINDINGS.symlink_to(s.MIMEFILE)
-  self.assertIn("symlink",s.doctor())
   self.assertIn("multiple",s.doctor())
   self.assertNotIn(str(s.DATA.parent),s.doctor())
-  with self.assertRaisesRegex(RuntimeError,"Linked configuration"):s.change("folio")
+ def test_symlinked_settings_switch(self):
+  # Dotfiles setups symlink managed settings; switching follows the link and
+  # keeps it, editing the real file the link points to.
+  real=s.DATA/"dotfiles"/"bindings.lua"
+  content=s.read(s.BINDINGS)
+  s.write(real,content);s.BINDINGS.unlink();s.BINDINGS.symlink_to(real)
+  s.change("folio")
+  self.assertTrue(s.BINDINGS.is_symlink())
+  self.assertEqual(s.read(s.BINDINGS),s.read(real))
+  self.assertEqual(s.read(real).count(s.BSTART),1)
+  self.assertIn("folio.desktop",s.read(s.MIMEFILE))
+  s.change()
+  self.assertTrue(s.BINDINGS.is_symlink())
+  self.assertEqual(s.read(real),content)
+ def test_broken_symlink_reports_missing(self):
+  s.BINDINGS.unlink();s.BINDINGS.symlink_to(s.DATA/"dotfiles"/"bindings.lua")
+  with self.assertRaisesRegex(RuntimeError,"Expected Omarchy Lua bindings"):s.change("folio")
   self.assertIsNone(s.get_state())
+ def test_directory_symlink_still_refused(self):
+  # parent() opens every path part with O_NOFOLLOW, so a symlinked directory
+  # in the path stays refused even though a symlinked file is followed.
+  link=s.DATA/"linked";link.parent.mkdir(exist_ok=True);link.symlink_to(s.CONFIG)
+  with self.assertRaises(OSError):s.write(link/"other","test")
  def test_empty_menu(self):
   with patch.object(s,"ROOTS",[]),patch.object(s.shutil,"which",return_value=None):
    self.assertEqual(self.cli("empty"),0)

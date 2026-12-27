@@ -80,7 +80,7 @@ The report shows installation type, duplicate candidates, FileManager1 availabil
 
 - **Multiple installs** — check which copy your desktop entry launches. Use its matching service files.
 - **Missing or mismatched** — repair the installation before switching. File Defaults won't combine a standalone launcher with another version’s helper.
-- **Symlinked settings** — switching is blocked to protect your dotfiles. Executable links such as Flea’s `current` are supported separately.
+- **Symlinked settings** — a symlinked managed file is followed: the switch updates the file it points to and keeps the link, so dotfiles setups work. A symlinked directory in the path is still refused. Executable links such as Flea’s `current` are supported separately.
 
 Tested with packaged Folio and Flea, the official Flea 0.6.1 standalone layout, a user-local Strata installation and Nautilus with GTK. Flatpak, AppImage and arbitrary launcher wrappers are outside the supported layouts.
 
